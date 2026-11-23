@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, JSON, Numeric, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, JSON, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -10,6 +10,9 @@ from app.database.base import Base
 
 class Transaction(Base):
     __tablename__ = "transactions"
+    __table_args__ = (
+        UniqueConstraint("wallet_id", "client_idempotency_key", name="uq_transactions_wallet_client_idempotency"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         primary_key=True,
@@ -76,6 +79,8 @@ class Transaction(Base):
         nullable=True,
         index=True,
     )
+
+    client_idempotency_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     description: Mapped[str | None] = mapped_column(
         Text,

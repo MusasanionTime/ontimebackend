@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     BIGISUB_PROVIDER_PIN: str = ""
     # Legacy VTU purchase path; override if BigiSub documents a different path.
     BIGISUB_DATA_PURCHASE_PATH: str = ""
+    BIGISUB_WEBHOOK_SECRET: str = ""
 
     # Other crypto provider
     CRYPTO_API_BASE_URL: str = ""

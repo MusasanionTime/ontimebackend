@@ -7,6 +7,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.models.admin import Admin
+from app.data_pricing.service import record_confirmed_data_sale
 from app.models.commission import CommissionConfiguration, CommissionReversal, PurchaseCommission
 from app.models.platform_wallet import PlatformWallet
 from app.models.transaction import Transaction
@@ -215,6 +216,11 @@ def finalize_confirmed_purchase(
     provider_name = provider or metadata.get("commission_provider") or transaction.provider or "unknown"
     if category not in SERVICE_KEYS:
         raise HTTPException(status_code=409, detail="Purchase service category is not eligible for commission processing.")
+
+    # New data purchases require an immutable price/cost snapshot. Historical
+    # data rows created before pricing was introduced remain outside this path.
+    if category == "data" and (transaction.provider_metadata or {}).get("data_revenue_accounting_required"):
+        record_confirmed_data_sale(db, transaction)
 
     transaction.status = "completed"
     commission = _post_purchase_commission(

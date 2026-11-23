@@ -6,6 +6,7 @@ from app.api.v1.routes.admin_audit import router as admin_audit_router
 from app.api.v1.routes.admin_bigisub import router as admin_bigisub_router
 from app.api.v1.routes.admin_changenow import router as admin_changenow_router
 from app.api.v1.routes.admin_commissions import router as admin_commissions_router
+from app.api.v1.routes.admin_data_pricing import router as admin_data_pricing_router
 from app.api.v1.routes.admin_monnify import router as admin_monnify_router
 from app.api.v1.routes.admin_platform_wallet import (
     router as admin_platform_wallet_router,
@@ -13,6 +14,7 @@ from app.api.v1.routes.admin_platform_wallet import (
 from app.api.v1.routes.admin_referral import router as admin_referral_router
 from app.api.v1.routes.auth import router as auth_router
 from app.api.v1.routes.bigisub import router as bigisub_router
+from app.api.v1.routes.bigisub_webhooks import router as bigisub_webhooks_router
 from app.api.v1.routes.changenow import router as changenow_router
 from app.api.v1.routes.login import router as login_router
 from app.api.v1.routes.monnify import router as monnify_router
@@ -94,6 +96,7 @@ app.include_router(changenow_router, prefix="/api/v1")
 # =========================================================
 
 app.include_router(bigisub_router, prefix="/api/v1")
+app.include_router(bigisub_webhooks_router, prefix="/api/v1")
 
 
 # =========================================================
@@ -107,6 +110,7 @@ app.include_router(admin_referral_router, prefix="/api/v1")
 app.include_router(admin_monnify_router, prefix="/api/v1")
 app.include_router(admin_changenow_router, prefix="/api/v1")
 app.include_router(admin_commissions_router, prefix="/api/v1")
+app.include_router(admin_data_pricing_router, prefix="/api/v1")
 app.include_router(admin_bigisub_router, prefix="/api/v1")
 app.include_router(admin_audit_router, prefix="/api/v1")
 

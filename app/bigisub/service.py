@@ -143,6 +143,12 @@ class BigisubService:
             ported_number=ported_number,
         )
 
+    def get_transaction_status(self, transaction_id: str) -> dict[str, Any]:
+        return self.client.get_transaction_status(transaction_id)
+
+    def requery_transaction_status(self, transaction_id: str) -> dict[str, Any]:
+        return self.client.requery_transaction_status(transaction_id)
+
     # ============================================================
     # CABLE TV
     # ============================================================

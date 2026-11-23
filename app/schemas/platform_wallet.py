@@ -36,4 +36,5 @@ class PlatformWalletAdjustment(BaseModel):
     amount: Decimal = Field(gt=0)
     reference: str = Field(min_length=3, max_length=100)
     transaction_type: str = Field(min_length=3, max_length=40)
+    reason: str = Field(min_length=5, max_length=500)
     description: str | None = None

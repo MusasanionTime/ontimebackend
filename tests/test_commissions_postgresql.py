@@ -29,7 +29,7 @@ TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
 
 EXPECTED_DATABASE = "neondb"
 EXPECTED_HOST = "ep-old-flower-bdj55qjk.c-8.us-east-2.aws.neon.tech"
-EXPECTED_REVISION = "e2f471c39a60"
+EXPECTED_REVISION = "b6d40ce79d12"
 
 pytestmark = pytest.mark.postgresql
 
@@ -66,7 +66,7 @@ def _validated_url():
     return url
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture(scope="module")
 def pg():
     """Create and migrate a disposable PostgreSQL schema for one test."""
 
@@ -181,9 +181,34 @@ def pg():
 
 @pytest.fixture
 def db(pg):
-    """Provide a database session for the current isolated schema."""
+    """Provide a clean database session within the module's isolated schema."""
+
+    with pg["engine"].begin() as connection:
+        schema = connection.execute(text("SELECT current_schema()")).scalar_one()
+        tables = connection.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = :schema"),
+            {"schema": schema},
+        ).scalars().all()
+        truncatable = [name for name in tables if name != "alembic_version"]
+        if truncatable:
+            quoted = ", ".join(
+                f'"{schema.replace(chr(34), chr(34) * 2)}"."{name.replace(chr(34), chr(34) * 2)}"'
+                for name in truncatable
+            )
+            connection.exec_driver_sql(f"TRUNCATE TABLE {quoted} CASCADE")
 
     session = pg["sessions"]()
+    from app.models.commission import CommissionConfiguration
+
+    session.add(
+        CommissionConfiguration(
+            id=uuid.uuid4(), service_key="global", revision=1,
+            is_enabled=False, calculation_type=None, commission_value=None,
+            calculation_basis=None, effective_from=datetime.now(timezone.utc),
+            reason="Fresh isolated PostgreSQL test state; commissions disabled.",
+        )
+    )
+    session.commit()
 
     try:
         yield session
@@ -892,12 +917,11 @@ def test_postgres_ledger_failure_rolls_back_purchase_finalization(
         select(func.count(PlatformTransaction.id))
     ) == 0
 
-    # The platform wallet may be initialized independently of a ledger posting.
-    # A failed commission posting must leave its balance unchanged at zero.
+    # Wallet initialization is part of the same atomic posting transaction.
+    # A failed commission posting must not leave a partially-created ledger.
     platform_wallet = db.scalar(select(PlatformWallet))
 
-    assert platform_wallet is not None
-    assert platform_wallet.balance == Decimal("0.00")
+    assert platform_wallet is None
 
 
 # ---------------------------------------------------------------------
@@ -949,3 +973,201 @@ def test_postgres_insufficient_platform_funds_leave_reversal_for_review(db):
     assert db.scalar(
         select(PlatformWallet.balance)
     ) == Decimal("0.00")
+
+
+def _seed_priced_data_purchase(db, *, amount=Decimal("1000.00"), supplier_cost=Decimal("900.00")):
+    from app.models.data_pricing import DataPlanPrice
+
+    _, wallet, transaction = _seed_purchase(
+        db, amount=amount, category="data", purchase_amount=amount
+    )
+    price = DataPlanPrice(
+        id=uuid.uuid4(), provider="bigisub", network_id=1, plan_id=23,
+        network_name="MTN", plan_name="5GB", approved_supplier_cost=supplier_cost,
+        observed_supplier_cost=supplier_cost, selling_price=amount, is_active=True,
+    )
+    db.add(price)
+    transaction.provider_reference = f"PROVIDER-{transaction.reference}"
+    transaction.provider_metadata = {
+        **(transaction.provider_metadata or {}),
+        "data_revenue_accounting_required": True,
+        "data_pricing": {
+            "data_plan_price_id": str(price.id), "network_id": 1, "plan_id": 23,
+            "supplier_cost": str(supplier_cost), "selling_price": str(amount),
+            "applicable_fees": "0.00",
+        },
+    }
+    db.commit()
+    return wallet, transaction, price
+
+
+def test_postgres_concurrent_duplicate_data_success_callbacks_post_one_sale(pg, db):
+    from app.bigisub.reconciliation import apply_confirmed_data_status
+    from app.models.data_pricing import DataSaleAccounting
+    from app.models.platform_wallet import PlatformTransaction, PlatformWallet
+
+    _, transaction, _ = _seed_priced_data_purchase(db)
+    transaction_id = transaction.id
+    provider_reference = transaction.provider_reference
+    barrier = threading.Barrier(2)
+
+    def finalize():
+        session = pg["sessions"]()
+        try:
+            barrier.wait(timeout=10)
+            return apply_confirmed_data_status(
+                session,
+                transaction_id=transaction_id,
+                provider_reference=provider_reference,
+                final_status="successful",
+                source="postgres_concurrency_test",
+            )
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: finalize(), range(2)))
+
+    db.expire_all()
+    assert sorted(results) == ["already_final", "processed_success"]
+    assert db.scalar(select(func.count(DataSaleAccounting.id))) == 1
+    assert db.scalar(select(func.count(PlatformTransaction.id))) == 2
+    assert db.scalar(select(PlatformWallet.balance)) == Decimal("100.00")
+
+
+def test_postgres_concurrent_duplicate_data_failure_refunds_once(pg, db):
+    from app.bigisub.reconciliation import apply_confirmed_data_status
+    from app.models.data_pricing import DataSaleAccounting
+    from app.models.transaction import Transaction
+    from app.models.wallet import Wallet
+
+    wallet, transaction, _ = _seed_priced_data_purchase(db)
+    transaction_id = transaction.id
+    provider_reference = transaction.provider_reference
+    wallet_id = wallet.id
+    barrier = threading.Barrier(2)
+
+    def fail():
+        session = pg["sessions"]()
+        try:
+            barrier.wait(timeout=10)
+            return apply_confirmed_data_status(
+                session,
+                transaction_id=transaction_id,
+                provider_reference=provider_reference,
+                final_status="failed",
+                source="postgres_concurrency_test",
+            )
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: fail(), range(2)))
+
+    db.expire_all()
+    assert sorted(results) == ["already_final", "processed_failure"]
+    assert db.get(Transaction, transaction_id).status == "failed"
+    assert db.get(Wallet, wallet_id).balance == Decimal("1000.00")
+    assert db.scalar(select(func.count(Transaction.id)).where(Transaction.transaction_type == "data_purchase_refund")) == 1
+    assert db.scalar(select(func.count(DataSaleAccounting.id))) == 0
+
+
+def test_postgres_concurrent_duplicate_purchase_requests_charge_and_submit_once(pg, db, monkeypatch):
+    from app.api.v1.routes import bigisub as bigisub_routes
+    from app.api.v1.routes.bigisub import DataPurchaseRequest, purchase_data
+    from app.models.data_pricing import DataPlanPrice
+    from app.models.transaction import Transaction
+    from app.models.user import User
+    from app.models.wallet import Wallet
+
+    user_id = uuid.uuid4()
+    user = User(
+        id=user_id, email=f"{user_id.hex}@request.test", phone=None,
+        password_hash="integration-test", referral_code=f"R{user_id.hex[:12]}", is_active=True,
+    )
+    wallet = Wallet(
+        id=uuid.uuid4(), user_id=user_id, wallet_number=f"REQ-{user_id.hex[:20]}",
+        currency="NGN", balance=Decimal("2000.00"), status="active",
+    )
+    price = DataPlanPrice(
+        id=uuid.uuid4(), provider="bigisub", network_id=1, plan_id=23,
+        network_name="MTN", plan_name="5GB", approved_supplier_cost=Decimal("900.00"),
+        observed_supplier_cost=Decimal("900.00"), selling_price=Decimal("1000.00"), is_active=True,
+    )
+    db.add_all([user, wallet, price])
+    db.commit()
+
+    monkeypatch.setattr(bigisub_routes, "_verify_transaction_pin", lambda *_args: None)
+    monkeypatch.setattr(bigisub_routes.settings, "BIGISUB_PROVIDER_PIN", "test-only")
+    monkeypatch.setattr(bigisub_routes.settings, "BIGISUB_DATA_PURCHASE_PATH", "/configured/test/path")
+    call_lock = threading.Lock()
+
+    class PendingFakeBigiSub:
+        def __init__(self):
+            self.purchase_calls = 0
+
+        def get_data_plans(self):
+            return {"data": [{"id": 23, "network": 1, "plan_amount": "900.00"}]}
+
+        def purchase_data(self, **_kwargs):
+            with call_lock:
+                self.purchase_calls += 1
+            return {"success": True, "data": {"status": "processing", "transaction_id": "PG-PENDING-001"}}
+
+    provider = PendingFakeBigiSub()
+    request = DataPurchaseRequest(
+        network=1, plan=23, phone_number="08012345678", transaction_pin="1234",
+        idempotency_key="pg-concurrent-key-000001",
+    )
+    barrier = threading.Barrier(2)
+
+    def submit():
+        session = pg["sessions"]()
+        try:
+            current_user = session.get(User, user_id)
+            barrier.wait(timeout=10)
+            return purchase_data(request, current_user, session, provider)
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: submit(), range(2)))
+
+    db.expire_all()
+    assert provider.purchase_calls == 1
+    assert results[0]["reference"] == results[1]["reference"]
+    assert {result["status"] for result in results} == {"pending"}
+    assert db.get(Wallet, wallet.id).balance == Decimal("1000.00")
+    assert db.scalar(select(func.count(Transaction.id)).where(Transaction.transaction_type == "data_purchase")) == 1
+
+
+def test_postgres_failed_data_finalization_rolls_back_all_revenue_entries(db, monkeypatch):
+    from app.bigisub.reconciliation import apply_confirmed_data_status
+    from app.commission import service as commission_service
+    from app.models.data_pricing import DataSaleAccounting
+    from app.models.platform_wallet import PlatformTransaction
+    from app.models.transaction import Transaction
+
+    _, transaction, _ = _seed_priced_data_purchase(db)
+
+    def fail_ledger(*_args, **_kwargs):
+        raise RuntimeError("synthetic data ledger failure")
+
+    monkeypatch.setattr(commission_service, "record_confirmed_data_sale", fail_ledger)
+    with pytest.raises(RuntimeError, match="synthetic data ledger failure"):
+        apply_confirmed_data_status(
+            db,
+            transaction_id=transaction.id,
+            provider_reference=transaction.provider_reference,
+            final_status="successful",
+            source="postgres_rollback_test",
+        )
+
+    db.expire_all()
+    current = db.get(Transaction, transaction.id)
+    assert current.status == "pending"
+    # Provider confirmation and all sale postings share one transaction; a
+    # ledger failure rolls back the confirmation marker as well.
+    assert (current.provider_metadata or {}).get("provider_success_confirmed") is None
+    assert db.scalar(select(func.count(DataSaleAccounting.id))) == 0
+    assert db.scalar(select(func.count(PlatformTransaction.id))) == 0

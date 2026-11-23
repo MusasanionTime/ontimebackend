@@ -1,6 +1,7 @@
 
 from typing import Any
 from decimal import Decimal, InvalidOperation
+from urllib.parse import quote
 
 import httpx
 
@@ -287,6 +288,24 @@ class BigisubClient:
             payload,
             timeout=60.0,
             preserve_error_body=True,
+        )
+
+    def get_transaction_status(self, transaction_id: str) -> dict[str, Any]:
+        """Read a BigiSub transaction by its returned transaction_id."""
+        if not transaction_id or len(transaction_id) > 150:
+            raise ValueError("A valid BigiSub transaction ID is required.")
+        return self._get(
+            f"/api/v2/anubis/transactions/{quote(transaction_id, safe='')}/"
+        )
+
+    def requery_transaction_status(self, transaction_id: str) -> dict[str, Any]:
+        """Ask BigiSub to requery a processing transaction with its provider."""
+        if not transaction_id or len(transaction_id) > 150:
+            raise ValueError("A valid BigiSub transaction ID is required.")
+        return self._request(
+            "POST",
+            f"/api/v2/anubis/transactions/{quote(transaction_id, safe='')}/requery/",
+            timeout=30.0,
         )
 
     # ============================================================

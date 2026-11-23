@@ -13,9 +13,12 @@ from app.auth.security import verify_transaction_pin
 from app.core.config import settings
 from app.database.database import get_db
 from app.models.wallet import Wallet
+from app.models.transaction import Transaction
 from app.wallet.service import WalletService
 from app.bigisub.service import BigisubService
 from app.commission.service import finalize_confirmed_purchase, record_provider_success
+from app.data_pricing.service import extract_data_plans
+from app.models.data_pricing import DataPlanPrice
 
 
 router = APIRouter(prefix="/bigisub", tags=["Bigisub"])
@@ -50,6 +53,7 @@ class DataPurchaseRequest(BaseModel):
     transaction_pin: str = Field(
         ..., min_length=4, max_length=4, pattern=r"^\d{4}$"
     )
+    idempotency_key: str | None = Field(default=None, min_length=16, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
     ported_number: bool = False
 
 
@@ -568,12 +572,59 @@ def purchase_airtime(
 @router.get("/data/plans")
 def get_data_plans(
     current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
     service: BigisubService = Depends(get_bigisub_service),
 ):
     try:
-        return service.get_data_plans()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        catalogue = extract_data_plans(service.get_data_plans())
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Unable to load the current data catalogue.") from exc
+    configured = db.scalars(
+        select(DataPlanPrice).where(DataPlanPrice.provider == "bigisub")
+    ).all()
+    by_key = {(row.network_id, row.plan_id): row for row in configured}
+    public_plans = []
+    for plan in catalogue:
+        price = by_key.get((plan["network_id"], plan["plan_id"]))
+        # Return only customer-facing catalogue fields plus the current admin
+        # price/status. Never pass through raw provider data because it may
+        # contain supplier costs and must not become a customer price fallback.
+        observed_cost_is_current = bool(
+            price
+            and price.observed_supplier_cost == price.approved_supplier_cost
+            and plan["supplier_cost"] == price.approved_supplier_cost
+        )
+        active = bool(
+            price
+            and price.is_active
+            and not price.supplier_disabled
+            and not plan["provider_disabled"]
+            and observed_cost_is_current
+        )
+        public_plans.append(
+            {
+                "id": plan["plan_id"],
+                "plan": plan["plan_id"],
+                "plan_id": plan["plan_id"],
+                "network": plan["network_id"],
+                "network_id": plan["network_id"],
+                "network_name": plan["network_name"],
+                "name": plan["plan_name"],
+                "plan_name": plan["plan_name"],
+                "plan_volume": plan["plan_volume"],
+                "validity": plan["validity"],
+                "plan_disabled": bool(
+                    plan["provider_disabled"] or (price and price.supplier_disabled)
+                ),
+                "is_active": active,
+                "selling_price": (
+                    str(price.selling_price)
+                    if active and price and price.selling_price is not None
+                    else None
+                ),
+            }
+        )
+    return {"success": True, "data": public_plans}
 
 
 # ============================================================
@@ -587,6 +638,26 @@ def purchase_data(
     db: Session = Depends(get_db),
     service: BigisubService = Depends(get_bigisub_service),
 ):
+    _verify_transaction_pin(current_user, payload.transaction_pin)
+
+    wallet = _get_active_ngn_wallet(db, current_user.id)
+    if payload.idempotency_key:
+        prior = db.scalar(
+            select(Transaction).where(
+                Transaction.wallet_id == wallet.id,
+                Transaction.client_idempotency_key == payload.idempotency_key,
+            ).with_for_update()
+        )
+        if prior:
+            prior_request = (prior.provider_metadata or {}).get("data_request") or {}
+            if (prior_request.get("network"), prior_request.get("plan"), prior_request.get("phone_number")) != (payload.network, payload.plan, payload.phone_number):
+                raise HTTPException(status_code=409, detail="Idempotency key was already used for a different data purchase.")
+            if prior.status == "completed":
+                return {"success": True, "status": "successful", "reference": prior.reference, "provider_reference": prior.provider_reference, "message": "This purchase request was already completed."}
+            if prior.status == "pending":
+                return {"success": True, "status": "pending", "reference": prior.reference, "provider_reference": prior.provider_reference, "message": "This purchase request is already processing. Do not submit it again."}
+            return {"success": False, "status": "failed", "reference": prior.reference, "provider_reference": prior.provider_reference, "message": "This purchase request already failed and was not resubmitted."}
+
     if (
         not settings.BIGISUB_PROVIDER_PIN.strip()
         or not settings.BIGISUB_DATA_PURCHASE_PATH.strip()
@@ -596,8 +667,6 @@ def purchase_data(
             detail="Data purchases are not enabled. Configure BigiSub settings.",
         )
 
-    _verify_transaction_pin(current_user, payload.transaction_pin)
-
     try:
         catalogue = service.get_data_plans()
     except Exception as exc:
@@ -606,40 +675,38 @@ def purchase_data(
             detail="Unable to verify the data plan price with BigiSub.",
         ) from exc
 
-    rows = catalogue.get("data", []) if isinstance(catalogue, dict) else catalogue
-    if isinstance(rows, dict):
-        rows = rows.get("plans", rows.get("results", []))
-
-    if not isinstance(rows, list):
-        raise HTTPException(status_code=502, detail="Invalid data catalogue.")
-
-    selected = next(
-        (
-            row for row in rows
-            if isinstance(row, dict)
-            and str(row.get("id", row.get("plan", ""))) == str(payload.plan)
-            and str(row.get("network", "")) == str(payload.network)
-        ),
-        None,
-    )
+    try:
+        rows = extract_data_plans(catalogue)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Invalid data catalogue.") from exc
+    selected = next((row for row in rows if row["plan_id"] == payload.plan and row["network_id"] == payload.network), None)
 
     if not selected:
         raise HTTPException(status_code=400, detail="Selected data plan unavailable.")
 
-    if str(selected.get("plan_disabled", "false")).lower() == "true":
+    if selected["provider_disabled"]:
         raise HTTPException(status_code=400, detail="Selected data plan is disabled.")
 
-    try:
-        amount = Decimal(
-            str(selected.get("plan_amount", selected.get("amount")))
-        ).quantize(Decimal("0.01"))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="Invalid data plan price.") from exc
+    pricing = db.scalar(
+        select(DataPlanPrice).where(
+            DataPlanPrice.provider == "bigisub",
+            DataPlanPrice.network_id == payload.network,
+            DataPlanPrice.plan_id == payload.plan,
+        ).with_for_update()
+    )
+    if not pricing or not pricing.is_active or pricing.selling_price is None:
+        raise HTTPException(status_code=409, detail="This data plan is not currently available for purchase.")
+    if pricing.supplier_disabled:
+        raise HTTPException(status_code=409, detail="BigiSub currently marks this data plan as disabled.")
+    if pricing.observed_supplier_cost != pricing.approved_supplier_cost or selected["supplier_cost"] != pricing.approved_supplier_cost:
+        raise HTTPException(status_code=409, detail="The supplier cost changed. The plan is paused until an administrator reviews its price.")
 
-    if not amount.is_finite() or amount <= 0:
-        raise HTTPException(status_code=400, detail="Invalid data plan price.")
+    amount = pricing.selling_price
+    supplier_cost = pricing.approved_supplier_cost
+    applicable_fees = Decimal("0.00")
+    if amount - supplier_cost - applicable_fees < 0:
+        raise HTTPException(status_code=409, detail="The approved data plan has an invalid negative margin.")
 
-    wallet = _get_active_ngn_wallet(db, current_user.id)
     reference = f"ONTIME-DATA-{uuid.uuid4().hex[:20].upper()}"
 
     transaction = WalletService.reserve_for_withdrawal(
@@ -651,9 +718,22 @@ def purchase_data(
         description=f"Data purchase to {payload.phone_number}, plan {payload.plan}",
     )
     transaction.transaction_type = "data_purchase"
+    transaction.client_idempotency_key = payload.idempotency_key
     transaction.provider_metadata = {
         **(transaction.provider_metadata or {}),
+        "data_request": {"network": payload.network, "plan": payload.plan, "phone_number": payload.phone_number},
         "commission_purchase_amount": str(amount),
+        "data_revenue_accounting_required": True,
+        "data_pricing": {
+            "data_plan_price_id": str(pricing.id),
+            "network_id": payload.network,
+            "plan_id": payload.plan,
+            "supplier_cost": str(supplier_cost),
+            "selling_price": str(amount),
+            "applicable_fees": str(applicable_fees),
+            "gross_profit": str(amount - supplier_cost - applicable_fees),
+            "price_revision": pricing.revision,
+        },
     }
     db.commit()
     db.refresh(transaction)
