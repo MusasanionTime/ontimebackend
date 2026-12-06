@@ -10,7 +10,11 @@ from app.models.platform_wallet import PlatformTransaction, PlatformWallet
 
 
 def get_or_create_platform_wallet(db: Session) -> PlatformWallet:
-    wallet = db.scalar(select(PlatformWallet).with_for_update())
+    wallet = db.scalar(
+        select(PlatformWallet)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if wallet:
         return wallet
 
@@ -114,6 +118,7 @@ def _existing_system_transaction(
         select(PlatformTransaction)
         .where(PlatformTransaction.reference == reference)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not existing:
         return None
@@ -180,7 +185,11 @@ def debit_platform_wallet_system(
     )
     if existing:
         return existing
-    wallet = db.scalar(select(PlatformWallet).with_for_update())
+    wallet = db.scalar(
+        select(PlatformWallet)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if not wallet:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Platform wallet is unavailable.")
     if wallet.status != "active":

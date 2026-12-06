@@ -499,13 +499,36 @@ def test_login_queues_topify_provisioning_without_waiting_for_provider(
     db.commit()
     monkeypatch.setattr("app.api.v1.routes.login.verify_password", lambda *_: True)
     monkeypatch.setattr(
-        "app.api.v1.routes.login.create_access_token", lambda **_: "test-token"
+        "app.api.v1.routes.login.create_auth_session",
+        lambda *_args, **_kwargs: {
+            "access_token": "test-token",
+            "refresh_token": "test-refresh",
+            "expires_in": 900,
+        },
     )
     tasks = BackgroundTasks()
+    from fastapi import Request, Response
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+            "http_version": "1.1",
+            "root_path": "",
+        }
+    )
 
     response = login_route(
         LoginRequest(email=user.email, password="password"),
         tasks,
+        request,
+        Response(),
         db,
     )
 

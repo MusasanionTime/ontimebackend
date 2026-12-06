@@ -1,4 +1,5 @@
 from app.models.admin import Admin
+from app.models.auth_session import AuthRefreshToken, AuthSession
 from app.models.admin_audit_log import AdminAuditLog
 from app.models.crypto_exchange import CryptoExchange
 from app.models.data_pricing import DataPlanPrice, DataPlanPriceHistory, DataSaleAccounting
@@ -17,6 +18,8 @@ from app.models.withdrawal_bank_account import WithdrawalBankAccount
 
 __all__ = [
     "Admin",
+    "AuthSession",
+    "AuthRefreshToken",
     "AdminAuditLog",
     "CryptoExchange",
     "DataPlanPrice",

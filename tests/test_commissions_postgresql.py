@@ -27,9 +27,11 @@ from sqlalchemy.pool import NullPool
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
 
-EXPECTED_DATABASE = "neondb"
-EXPECTED_HOST = "ep-old-flower-bdj55qjk.c-8.us-east-2.aws.neon.tech"
-EXPECTED_REVISION = "b6d40ce79d12"
+STAGING_DATABASE = "neondb"
+STAGING_HOST = "ep-old-flower-bdj55qjk.c-8.us-east-2.aws.neon.tech"
+LOCAL_TEST_DATABASE = "ontime_subdata_test"
+LOCAL_TEST_HOSTS = {"localhost", "127.0.0.1", "::1"}
+EXPECTED_REVISION = "61f02a9cbd34"
 
 pytestmark = pytest.mark.postgresql
 
@@ -48,20 +50,20 @@ def _validated_url():
     if url.get_backend_name() != "postgresql":
         pytest.fail("TEST_DATABASE_URL must target PostgreSQL.")
 
-    if (url.database or "").lower() != EXPECTED_DATABASE:
-        pytest.fail(
-            f"PostgreSQL integration tests require database {EXPECTED_DATABASE}."
-        )
-
-    if (url.host or "").lower() != EXPECTED_HOST:
-        pytest.fail(
-            "PostgreSQL integration tests require the dedicated Neon staging host."
-        )
-
     if not url.host or any(
         marker in url.host.lower() for marker in ("railway", "rlwy")
     ):
         pytest.fail("Railway database connections are prohibited.")
+
+    host = (url.host or "").lower()
+    database = (url.database or "").lower()
+    neon_staging = host == STAGING_HOST and database == STAGING_DATABASE
+    local_test = host in LOCAL_TEST_HOSTS and database == LOCAL_TEST_DATABASE
+    if not (neon_staging or local_test):
+        pytest.fail(
+            "TEST_DATABASE_URL must target the dedicated Neon staging database "
+            "or local ontime_subdata_test database."
+        )
 
     return url
 
@@ -96,10 +98,8 @@ def pg():
                 "SHOW server_version"
             ).scalar_one()
 
-            if db_name != EXPECTED_DATABASE:
-                pytest.fail(
-                    "Connected PostgreSQL database name did not match staging."
-                )
+            if db_name != url.database:
+                pytest.fail("Connected PostgreSQL database name did not match the approved test target.")
 
             if version_num < 140000:
                 pytest.fail("PostgreSQL 14 or newer is required.")
@@ -1004,10 +1004,12 @@ def _seed_priced_data_purchase(db, *, amount=Decimal("1000.00"), supplier_cost=D
 def test_postgres_concurrent_duplicate_data_success_callbacks_post_one_sale(pg, db):
     from app.bigisub.reconciliation import apply_confirmed_data_status
     from app.models.data_pricing import DataSaleAccounting
+    from app.models.commission import PurchaseCommission
     from app.models.platform_wallet import PlatformTransaction, PlatformWallet
 
     _, transaction, _ = _seed_priced_data_purchase(db)
     transaction_id = transaction.id
+    _enable_commission(db, category="data", rate=Decimal("2"))
     provider_reference = transaction.provider_reference
     barrier = threading.Barrier(2)
 
@@ -1031,8 +1033,20 @@ def test_postgres_concurrent_duplicate_data_success_callbacks_post_one_sale(pg, 
     db.expire_all()
     assert sorted(results) == ["already_final", "processed_success"]
     assert db.scalar(select(func.count(DataSaleAccounting.id))) == 1
-    assert db.scalar(select(func.count(PlatformTransaction.id))) == 2
-    assert db.scalar(select(PlatformWallet.balance)) == Decimal("100.00")
+    assert db.scalar(select(func.count(PlatformTransaction.id))) == 3
+    assert db.scalar(select(func.count(PlatformTransaction.id)).where(
+        PlatformTransaction.transaction_type == "data_sales_revenue"
+    )) == 1
+    assert db.scalar(select(func.count(PlatformTransaction.id)).where(
+        PlatformTransaction.transaction_type == "data_supplier_cost"
+    )) == 1
+    assert db.scalar(select(func.count(PurchaseCommission.id)).where(
+        PurchaseCommission.source_transaction_id == transaction_id
+    )) == 1
+    assert db.scalar(select(func.count(PlatformTransaction.id)).where(
+        PlatformTransaction.reference == f"PCOM-{transaction_id.hex.upper()}"
+    )) == 1
+    assert db.scalar(select(PlatformWallet.balance)) == Decimal("120.00")
 
 
 def test_postgres_concurrent_duplicate_data_failure_refunds_once(pg, db):
@@ -1066,9 +1080,17 @@ def test_postgres_concurrent_duplicate_data_failure_refunds_once(pg, db):
 
     db.expire_all()
     assert sorted(results) == ["already_final", "processed_failure"]
-    assert db.get(Transaction, transaction_id).status == "failed"
+    assert db.get(Transaction, transaction_id).status == "refunded"
     assert db.get(Wallet, wallet_id).balance == Decimal("1000.00")
-    assert db.scalar(select(func.count(Transaction.id)).where(Transaction.transaction_type == "data_purchase_refund")) == 1
+    refunds = db.scalars(select(Transaction).where(
+        Transaction.wallet_id == wallet_id,
+        Transaction.reference == f"{transaction.reference}-REFUND",
+    )).all()
+    assert len(refunds) == 1
+    assert refunds[0].transaction_type == "data_purchase_refund"
+    assert refunds[0].direction == "credit"
+    assert refunds[0].amount == transaction.amount
+    assert refunds[0].status == "completed"
     assert db.scalar(select(func.count(DataSaleAccounting.id))) == 0
 
 
@@ -1171,3 +1193,169 @@ def test_postgres_failed_data_finalization_rolls_back_all_revenue_entries(db, mo
     assert (current.provider_metadata or {}).get("provider_success_confirmed") is None
     assert db.scalar(select(func.count(DataSaleAccounting.id))) == 0
     assert db.scalar(select(func.count(PlatformTransaction.id))) == 0
+
+
+def test_postgres_webhook_and_worker_failure_race_credits_one_refund(pg, db, monkeypatch):
+    """A signed callback and real worker entrypoint can race safely."""
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from starlette.requests import Request
+
+    from app.api.v1.routes import bigisub_webhooks
+    from app.bigisub import reconciliation_worker
+    from app.core.config import settings
+    from app.models.transaction import Transaction
+    from app.models.user import User
+    from app.models.wallet import Wallet
+
+    user_id = uuid.uuid4()
+    wallet_id = uuid.uuid4()
+    transaction_id = uuid.uuid4()
+    provider_reference = f"PG-REFUND-{uuid.uuid4().hex[:18]}"
+    internal_reference = f"ONTIME-AIRTIME-{uuid.uuid4().hex[:18]}"
+    db.add(User(
+        id=user_id,
+        email=f"{uuid.uuid4().hex}@example.test",
+        phone=f"08{uuid.uuid4().int % 10**9:09d}",
+        password_hash="test-only",
+        referral_code=f"T{uuid.uuid4().hex[:10]}",
+        first_name="Integration",
+        last_name="Test",
+        is_active=True,
+    ))
+    # These models do not have ORM relationships to order the unit of work;
+    # persist each foreign-key parent before adding its dependent row.
+    db.flush()
+    db.add(Wallet(
+        id=wallet_id,
+        user_id=user_id,
+        wallet_number=f"PG{uuid.uuid4().hex[:20]}",
+        currency="NGN",
+        balance=Decimal("0.00"),
+        status="active",
+    ))
+    db.flush()
+    payload = {
+        "event": "transaction.settled",
+        "event_id": f"evt_{uuid.uuid4().hex}",
+        "occurred_at": "2026-12-05T12:00:00Z",
+        "source": "bigisub",
+        "data": {
+            "reference": provider_reference,
+            "request_id": internal_reference,
+            "service": "airtime",
+            "status": "failed",
+            "amount": "100.00",
+            "channel": "partner_api",
+        },
+    }
+    webhook_secret = "whsec_postgresql_race_test_only"
+    monkeypatch.setattr(settings, "BIGISUB_WEBHOOK_SECRET", webhook_secret)
+    raw_body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    timestamp = str(int(time.time()))
+    signature = hmac.new(
+        webhook_secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256
+    ).hexdigest()
+    request_scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/api/v1/webhooks/bigisub/settled",
+        "raw_path": b"/api/v1/webhooks/bigisub/settled",
+        "query_string": b"",
+        "headers": [
+            (b"x-timestamp", timestamp.encode()),
+            (b"x-signature", signature.encode()),
+            (b"x-rif-event", b"transaction.settled"),
+            (b"idempotency-key", payload["event_id"].encode()),
+        ],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 443),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+
+    webhook_request = Request(request_scope, receive)
+    db.add(Transaction(
+        id=transaction_id,
+        wallet_id=wallet_id,
+        reference=internal_reference,
+        transaction_type="airtime_purchase",
+        direction="debit",
+        amount=Decimal("100.00"),
+        balance_before=Decimal("100.00"),
+        balance_after=Decimal("0.00"),
+        currency="NGN",
+        status="pending",
+        provider="bigisub",
+        provider_reference=provider_reference,
+        provider_metadata={"bigisub_reconciliation_amount": "100.00"},
+    ))
+    db.commit()
+    barrier = threading.Barrier(2)
+
+    def call_webhook() -> dict:
+        session = pg["sessions"]()
+        try:
+            barrier.wait(timeout=10)
+            coroutine = bigisub_webhooks.bigisub_settled_webhook(webhook_request, session)
+            iterator = coroutine.__await__()
+            try:
+                iterator.send(None)
+            except StopIteration as completed:
+                return completed.value
+            raise AssertionError("The in-memory webhook unexpectedly performed asynchronous I/O")
+        finally:
+            session.close()
+
+    class ConfirmedFailureProvider:
+        def __init__(self):
+            self.calls = 0
+            self.lock = threading.Lock()
+
+        def requery_transaction_status(self, reference: str) -> dict:
+            with self.lock:
+                self.calls += 1
+            assert reference == provider_reference
+            barrier.wait(timeout=10)
+            return {
+                "success": True,
+                "data": {
+                    "tranx_id": provider_reference,
+                    "service_type": "airtime",
+                    "amount": "100.00",
+                    "status": "failed",
+                },
+            }
+
+    provider = ConfirmedFailureProvider()
+    monkeypatch.setattr(reconciliation_worker, "SessionLocal", pg["sessions"])
+
+    def run_worker() -> int:
+        return reconciliation_worker.reconcile_once(service=provider, limit=10)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        webhook_future = pool.submit(call_webhook)
+        worker_future = pool.submit(run_worker)
+        webhook_result = webhook_future.result(timeout=30)
+        worker_count = worker_future.result(timeout=30)
+
+    db.expire_all()
+    assert webhook_result["status"] in {"already_final", "processed_failure"}
+    assert provider.calls == 1
+    assert worker_count in {0, 1}
+    assert db.get(Wallet, wallet_id).balance == Decimal("100.00")
+    original = db.get(Transaction, transaction_id)
+    assert original.status == "refunded"
+    refunds = db.scalars(select(Transaction).where(
+        Transaction.wallet_id == wallet_id,
+        Transaction.reference == f"{internal_reference}-REFUND",
+    )).all()
+    assert len(refunds) == 1
+    assert refunds[0].amount == Decimal("100.00")

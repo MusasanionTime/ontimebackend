@@ -497,17 +497,13 @@ class BigisubClient:
             )
 
         try:
-            numeric_amount = float(amount)
-        except (TypeError, ValueError) as exc:
+            numeric_amount = Decimal(str(amount))
+        except (InvalidOperation, TypeError, ValueError) as exc:
             raise ValueError(
                 "Electricity amount must be numeric."
             ) from exc
 
-        if (
-            not numeric_amount > 0
-            or numeric_amount == float("inf")
-            or numeric_amount != numeric_amount
-        ):
+        if not numeric_amount.is_finite() or numeric_amount <= 0:
             raise ValueError(
                 "Electricity amount must be a positive finite number."
             )
@@ -517,7 +513,7 @@ class BigisubClient:
             "meter_no": meter_no.strip(),
             "meter_type": meter_type,
             "phone_number": phone_number.strip(),
-            "amount": numeric_amount,
+            "amount": format(numeric_amount.quantize(Decimal("0.01")), ".2f"),
             "Customer_name": customer_name.strip(),
             "pin": provider_pin,
         }

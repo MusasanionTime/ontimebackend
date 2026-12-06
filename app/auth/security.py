@@ -37,7 +37,23 @@ def verify_transaction_pin(
     )
 
 
-def create_access_token(subject: str) -> str:
+def hash_authentication_pin(pin: str) -> str:
+    validate_authentication_pin(pin)
+    return password_hash.hash(pin)
+
+
+def verify_authentication_pin(pin: str, hashed_pin: str) -> bool:
+    return password_hash.verify(pin, hashed_pin)
+
+
+def validate_authentication_pin(pin: str) -> None:
+    if len(pin) != 6 or not pin.isdigit():
+        raise ValueError("Login PIN must contain exactly six digits.")
+    if pin in {"000000", "123456", "654321", "111111", "222222", "333333", "444444", "555555", "666666", "777777", "888888", "999999"}:
+        raise ValueError("Choose a less predictable login PIN.")
+
+
+def create_access_token(subject: str, session_id: str | None = None) -> str:
     expire = datetime.now(timezone.utc) + timedelta(
         minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
     )
@@ -45,7 +61,10 @@ def create_access_token(subject: str) -> str:
     payload = {
         "sub": str(subject),
         "exp": expire,
+        "type": "access",
     }
+    if session_id:
+        payload["sid"] = str(session_id)
 
     return jwt.encode(
         payload,
@@ -55,6 +74,11 @@ def create_access_token(subject: str) -> str:
 
 
 def decode_access_token(token: str) -> str | None:
+    claims = decode_access_claims(token)
+    return str(claims["sub"]) if claims else None
+
+
+def decode_access_claims(token: str) -> dict | None:
     try:
         payload = jwt.decode(
             token,
@@ -63,27 +87,10 @@ def decode_access_token(token: str) -> str | None:
         )
 
         subject = payload.get("sub")
-
-        print("=== JWT DEBUG ===")
-        print("JWT decoded successfully")
-        print("JWT subject:", subject)
-        print("JWT payload:", payload)
-        print("=================")
-
-        if not subject:
-            print("JWT DEBUG: No 'sub' found in token")
+        if not subject or payload.get("type", "access") != "access":
             return None
+        payload["sub"] = str(subject)
+        return payload
 
-        return str(subject)
-
-    except jwt.ExpiredSignatureError:
-        print("JWT DEBUG: Token has expired")
-        return None
-
-    except jwt.InvalidSignatureError:
-        print("JWT DEBUG: Invalid signature - SECRET_KEY mismatch")
-        return None
-
-    except jwt.InvalidTokenError as exc:
-        print("JWT DEBUG: Invalid token:", exc)
+    except jwt.InvalidTokenError:
         return None

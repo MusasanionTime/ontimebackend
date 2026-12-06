@@ -27,6 +27,7 @@ class WalletService:
             select(Transaction)
             .where(Transaction.reference == reference)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if not existing:
             return None
@@ -65,6 +66,7 @@ class WalletService:
             select(Wallet)
             .where(Wallet.id == wallet_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
         if not wallet:
@@ -120,6 +122,7 @@ class WalletService:
                 select(Transaction)
                 .where(Transaction.reference == purchase_reference)
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if purchase:
                 reverse_commission_for_purchase(

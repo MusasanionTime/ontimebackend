@@ -44,6 +44,7 @@ class AirtimePurchaseRequest(BaseModel):
     amount: str
     airtime_type: str = "vtu"
     pin: str = Field(..., min_length=4, max_length=4)
+    idempotency_key: str | None = Field(default=None, min_length=16, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 class DataPurchaseRequest(BaseModel):
@@ -72,6 +73,7 @@ class ElectricityPurchaseRequest(BaseModel):
     transaction_pin: str = Field(
         ..., min_length=4, max_length=4, pattern=r"^\d{4}$"
     )
+    idempotency_key: str | None = Field(default=None, min_length=16, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 class ResultCheckerPurchaseRequest(BaseModel):
@@ -80,6 +82,7 @@ class ResultCheckerPurchaseRequest(BaseModel):
     transaction_pin: str = Field(
         ..., min_length=4, max_length=4, pattern=r"^\d{4}$"
     )
+    idempotency_key: str | None = Field(default=None, min_length=16, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 # ============================================================
@@ -120,6 +123,45 @@ def _get_active_ngn_wallet(db: Session, user_id):
         )
 
     return wallet
+
+
+def _existing_idempotent_purchase(
+    db: Session,
+    *,
+    wallet_id,
+    key: str | None,
+    transaction_type: str,
+    request_data: dict,
+):
+    if not key:
+        return None
+    prior = db.scalar(
+        select(Transaction)
+        .where(
+            Transaction.wallet_id == wallet_id,
+            Transaction.client_idempotency_key == key,
+        )
+        .with_for_update()
+    )
+    if not prior:
+        return None
+    saved_request = (prior.provider_metadata or {}).get("client_request")
+    if prior.transaction_type != transaction_type or saved_request != request_data:
+        raise HTTPException(status_code=409, detail="Idempotency key was already used for a different purchase.")
+    statuses = {
+        "completed": (True, "successful"),
+        "pending": (True, "pending"),
+        "refunded": (False, "refunded"),
+        "failed": (False, "failed"),
+    }
+    success, state = statuses.get(prior.status, (True, "pending"))
+    return {
+        "success": success,
+        "status": state,
+        "reference": prior.reference,
+        "provider_reference": prior.provider_reference,
+        "message": "This purchase request was already processed and was not submitted again.",
+    }
 
 
 def _provider_response(provider_result):
@@ -289,6 +331,23 @@ def purchase_airtime(
             detail="Incorrect transaction PIN.",
         )
 
+    wallet = _get_active_ngn_wallet(db, current_user.id)
+    client_request = {
+        "network": payload.network,
+        "phone_number": phone_number,
+        "amount": format(amount, ".2f"),
+        "airtime_type": airtime_type,
+    }
+    previous = _existing_idempotent_purchase(
+        db,
+        wallet_id=wallet.id,
+        key=payload.idempotency_key,
+        transaction_type="airtime_purchase",
+        request_data=client_request,
+    )
+    if previous:
+        return previous
+
     # 5. Verify BigiSub configuration
     provider_pin = getattr(
         settings,
@@ -301,15 +360,6 @@ def purchase_airtime(
             status_code=503,
             detail="Airtime service is currently unavailable.",
         )
-
-    # 6. Get and lock customer's active NGN wallet
-    try:
-        wallet = _get_active_ngn_wallet(
-            db,
-            current_user.id,
-        )
-    except HTTPException:
-        raise
 
     # 7. Generate transaction reference
     reference = (
@@ -330,9 +380,12 @@ def purchase_airtime(
         )
 
         transaction.transaction_type = "airtime_purchase"
+        transaction.client_idempotency_key = payload.idempotency_key
         transaction.provider_metadata = {
             **(transaction.provider_metadata or {}),
             "commission_purchase_amount": str(amount),
+            "bigisub_reconciliation_amount": str(amount),
+            "client_request": client_request,
         }
 
         db.commit()
@@ -516,7 +569,7 @@ def purchase_airtime(
                 ),
             )
 
-            transaction.status = "failed"
+            transaction.status = "refunded"
 
             db.commit()
             db.refresh(transaction)
@@ -723,6 +776,7 @@ def purchase_data(
         **(transaction.provider_metadata or {}),
         "data_request": {"network": payload.network, "plan": payload.plan, "phone_number": payload.phone_number},
         "commission_purchase_amount": str(amount),
+        "bigisub_reconciliation_amount": str(supplier_cost),
         "data_revenue_accounting_required": True,
         "data_pricing": {
             "data_plan_price_id": str(pricing.id),
@@ -825,7 +879,7 @@ def purchase_data(
             provider_reference=provider_reference,
             description=f"Refund for rejected data purchase {reference}",
         )
-        transaction.status = "failed"
+        transaction.status = "refunded"
         transaction.provider_reference = provider_reference
         db.commit()
     except Exception as exc:
@@ -923,6 +977,18 @@ def purchase_result_checker(
 
     _verify_transaction_pin(current_user, payload.transaction_pin)
 
+    wallet = _get_active_ngn_wallet(db, current_user.id)
+    client_request = {"exam": exam, "quantity": payload.quantity}
+    previous = _existing_idempotent_purchase(
+        db,
+        wallet_id=wallet.id,
+        key=payload.idempotency_key,
+        transaction_type="result_checker_purchase",
+        request_data=client_request,
+    )
+    if previous:
+        return previous
+
     # Fetch the actual current provider price.
     try:
         catalogue = service.get_result_checker_prices()
@@ -985,8 +1051,7 @@ def purchase_result_checker(
 
     total_amount = (unit_price * payload.quantity).quantize(Decimal("0.01"))
 
-    # Lock wallet and reserve funds before contacting the provider.
-    wallet = _get_active_ngn_wallet(db, current_user.id)
+    # Reserve funds before contacting the provider.
     reference = f"ONTIME-RESULT-{uuid.uuid4().hex[:20].upper()}"
 
     transaction = WalletService.reserve_for_withdrawal(
@@ -1000,9 +1065,12 @@ def purchase_result_checker(
         ),
     )
     transaction.transaction_type = "result_checker_purchase"
+    transaction.client_idempotency_key = payload.idempotency_key
     transaction.provider_metadata = {
         **(transaction.provider_metadata or {}),
         "commission_purchase_amount": str(total_amount),
+        "bigisub_reconciliation_amount": str(total_amount),
+        "client_request": client_request,
     }
     db.commit()
     db.refresh(transaction)
@@ -1130,7 +1198,7 @@ def purchase_result_checker(
             provider_reference=provider_reference,
             description=f"Refund for rejected Result Checker purchase {reference}",
         )
-        transaction.status = "failed"
+        transaction.status = "refunded"
         transaction.provider_reference = provider_reference
         db.commit()
     except Exception as exc:
@@ -1235,6 +1303,24 @@ def purchase_electricity(
             status_code=400,
             detail="Amount must be greater than zero.",
         )
+
+    wallet = _get_active_ngn_wallet(db, current_user.id)
+    client_request = {
+        "company": payload.company.strip().lower(),
+        "meter_no": payload.meter_no.strip(),
+        "meter_type": payload.meter_type,
+        "phone_number": payload.phone_number.strip(),
+        "amount": format(amount, ".2f"),
+    }
+    previous = _existing_idempotent_purchase(
+        db,
+        wallet_id=wallet.id,
+        key=payload.idempotency_key,
+        transaction_type="electricity_purchase",
+        request_data=client_request,
+    )
+    if previous:
+        return previous
 
     # Verify meter first.
     try:
@@ -1397,7 +1483,6 @@ def purchase_electricity(
         )
 
     total_amount = amount + fee
-    wallet = _get_active_ngn_wallet(db, current_user.id)
     reference = f"ONTIME-ELECTRICITY-{uuid.uuid4().hex[:20].upper()}"
 
     transaction = WalletService.reserve_for_withdrawal(
@@ -1413,9 +1498,14 @@ def purchase_electricity(
         ),
     )
     transaction.transaction_type = "electricity_purchase"
+    transaction.client_idempotency_key = payload.idempotency_key
     transaction.provider_metadata = {
         **(transaction.provider_metadata or {}),
         "commission_purchase_amount": str(amount),
+        "bigisub_reconciliation_amount": str(amount),
+        "electricity_purchase_amount": str(amount),
+        "electricity_service_charge": str(fee),
+        "client_request": client_request,
     }
     db.commit()
     db.refresh(transaction)
@@ -1522,7 +1612,7 @@ def purchase_electricity(
             provider_reference=provider_reference,
             description=f"Refund for rejected electricity purchase {reference}",
         )
-        transaction.status = "failed"
+        transaction.status = "refunded"
         transaction.provider_reference = provider_reference
         db.commit()
     except Exception as exc:

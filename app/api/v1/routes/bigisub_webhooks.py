@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.bigisub.reconciliation import (
-    apply_confirmed_data_status,
+    apply_confirmed_purchase_status,
     parse_provider_amount,
     verify_bigisub_signature,
 )
@@ -22,6 +22,13 @@ from app.models.transaction import Transaction
 
 
 router = APIRouter(prefix="/webhooks/bigisub", tags=["BigiSub Webhooks"])
+
+SERVICE_TRANSACTION_TYPES = {
+    "data": "data_purchase",
+    "airtime": "airtime_purchase",
+    "electricity": "electricity_purchase",
+    "result_checker": "result_checker_purchase",
+}
 
 
 def _event_payload(raw_body: bytes) -> dict:
@@ -75,7 +82,10 @@ async def bigisub_settled_webhook(
         return {"success": True, "status": "test_event_ignored"}
 
     existing = db.scalar(
-        select(BigisubWebhookEvent).where(BigisubWebhookEvent.event_id == event_id).with_for_update()
+        select(BigisubWebhookEvent)
+        .where(BigisubWebhookEvent.event_id == event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if existing and existing.status not in {"received", "unmatched"}:
         return {"success": True, "status": "duplicate_ignored"}
@@ -112,15 +122,17 @@ async def bigisub_settled_webhook(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="BigiSub event amount is invalid.") from exc
 
+    transaction_type = SERVICE_TRANSACTION_TYPES.get(service_name)
     transaction = db.scalar(
         select(Transaction)
         .where(
             Transaction.provider == "bigisub",
             Transaction.provider_reference == provider_reference,
-            Transaction.transaction_type == "data_purchase",
+            Transaction.transaction_type == transaction_type,
         )
         .with_for_update()
-    )
+        .execution_options(populate_existing=True)
+    ) if transaction_type else None
     if transaction is None:
         if existing is None:
             existing = BigisubWebhookEvent(
@@ -146,17 +158,22 @@ async def bigisub_settled_webhook(
 
     if request_reference and request_reference != transaction.reference:
         status_value = "reference_mismatch"
-    elif service_name != "data":
-        status_value = "service_mismatch"
     elif transaction.provider_reference != provider_reference:
         status_value = "reference_mismatch"
     else:
-        expected_cost = (transaction.provider_metadata or {}).get("data_pricing", {}).get("supplier_cost")
+        metadata = transaction.provider_metadata or {}
+        expected_cost = metadata.get("bigisub_reconciliation_amount")
+        if expected_cost is None and service_name == "data":
+            expected_cost = metadata.get("data_pricing", {}).get("supplier_cost")
+        if expected_cost is None and service_name == "airtime":
+            expected_cost = transaction.amount
         try:
             expected_amount = parse_provider_amount(expected_cost)
         except ValueError:
             expected_amount = Decimal("-1.00")
         status_value = "amount_mismatch" if amount != expected_amount else "received"
+        if service_name not in SERVICE_TRANSACTION_TYPES:
+            status_value = "service_not_automated"
 
     event = existing or BigisubWebhookEvent(
         id=uuid.uuid4(), event_id=event_id, event_type=event_type, status=status_value
@@ -180,7 +197,7 @@ async def bigisub_settled_webhook(
         )
 
     try:
-        result = apply_confirmed_data_status(
+        result = apply_confirmed_purchase_status(
             db,
             transaction_id=transaction.id,
             provider_reference=provider_reference,

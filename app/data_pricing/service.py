@@ -26,37 +26,128 @@ def money(value: Any, *, allow_zero: bool = True) -> Decimal:
 
 
 def extract_data_plans(catalogue: Any) -> list[dict[str, Any]]:
-    """Normalize only documented fields exposed by the current BigiSub catalogue."""
-    rows = catalogue.get("data", []) if isinstance(catalogue, dict) else catalogue
+    """
+    Normalize BigiSub data plans.
+
+    BigiSub supplies the numeric bundle size in `size`
+    and its unit in `plan_volume`.
+
+    Example:
+        size=2, plan_volume="GB" -> "2 GB"
+        size=40, plan_volume="MB" -> "40 MB"
+    """
+
+    rows = (
+        catalogue.get("data", [])
+        if isinstance(catalogue, dict)
+        else catalogue
+    )
+
     if isinstance(rows, dict):
         rows = rows.get("plans", rows.get("results", []))
+
     if not isinstance(rows, list):
-        raise ValueError("BigiSub returned an unsupported data catalogue.")
+        raise ValueError(
+            "BigiSub returned an unsupported data catalogue."
+        )
 
     result: list[dict[str, Any]] = []
+
     for row in rows:
         if not isinstance(row, dict):
             continue
+
         try:
             network_id = int(row.get("network"))
             plan_id = int(row.get("id", row.get("plan")))
-            supplier_cost = money(row.get("plan_amount", row.get("amount")), allow_zero=False)
+
+            supplier_cost = money(
+                row.get("plan_amount", row.get("amount")),
+                allow_zero=False,
+            )
+
         except (TypeError, ValueError, InvalidOperation):
-            # A malformed plan must not be offered or priced from a fallback.
+            # A malformed plan must not be offered or priced
+            # from an unsafe fallback.
             continue
+
         if network_id < 1 or plan_id < 1:
             continue
+
+        # --------------------------------------------------
+        # Extract and normalize bundle size
+        # --------------------------------------------------
+
+        size = row.get("size")
+        unit = str(row.get("plan_volume") or "").strip()
+
+        formatted_size = ""
+
+        try:
+            numeric_size = Decimal(str(size))
+
+            if numeric_size.is_finite() and numeric_size > 0:
+                formatted_size = format(
+                    numeric_size.normalize(),
+                    "f",
+                )
+
+        except (InvalidOperation, TypeError, ValueError):
+            formatted_size = ""
+
+        if formatted_size and unit:
+            volume_label = f"{formatted_size} {unit}"
+        elif formatted_size:
+            volume_label = formatted_size
+        else:
+            volume_label = ""
+
+        # --------------------------------------------------
+        # Extract plan name
+        # --------------------------------------------------
+
+        plan_name = (
+            row.get("name")
+            or row.get("plan_name")
+            or row.get("validity")
+            or f"Plan {plan_id}"
+        )
+
+        # --------------------------------------------------
+        # Normalize provider plan
+        # --------------------------------------------------
+
         result.append({
             "network_id": network_id,
             "plan_id": plan_id,
-            "network_name": str(row.get("network_name") or row.get("network") or f"Network {network_id}")[:100],
-            "plan_name": str(row.get("name") or row.get("plan_name") or row.get("plan_volume") or f"Plan {plan_id}")[:200],
-            "plan_volume": str(row.get("plan_volume") or row.get("size") or "")[:80] or None,
-            "validity": str(row.get("validity") or "")[:100] or None,
+
+            "network_name": str(
+                row.get("network_name")
+                or row.get("network")
+                or f"Network {network_id}"
+            )[:100],
+
+            "plan_name": str(plan_name)[:200],
+
+            "plan_volume": volume_label[:80] or None,
+
+            "validity": str(
+                row.get("validity") or ""
+            )[:100] or None,
+
             "supplier_cost": supplier_cost,
-            "provider_disabled": str(row.get("plan_disabled", "false")).strip().lower() in {"true", "1", "yes"},
+
+            "provider_disabled": str(
+                row.get("plan_disabled", "false")
+            ).strip().lower() in {
+                "true",
+                "1",
+                "yes",
+            },
+
             "raw": row,
         })
+
     return result
 
 

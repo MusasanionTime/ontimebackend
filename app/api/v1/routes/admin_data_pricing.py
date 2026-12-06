@@ -16,6 +16,7 @@ from app.database.database import get_db
 from app.models.admin import Admin
 from app.models.data_pricing import DataPlanPrice, DataPlanPriceHistory, DataSaleAccounting
 from app.models.transaction import Transaction
+from app.models.wallet import Wallet
 from app.schemas.data_pricing import (
     DataPlanPriceHistoryItem,
     DataPlanPriceItem,
@@ -374,7 +375,7 @@ def customer_wallet_flows_summary(
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    """Customer wallet funding/outflow totals; these are liabilities, not platform cash."""
+    """Read-only internal totals; accounting ledgers are not verified bank cash."""
     def total(transaction_type: str, status_value: str, direction: str) -> Decimal:
         value = db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(
             Transaction.transaction_type == transaction_type,
@@ -384,13 +385,52 @@ def customer_wallet_flows_summary(
         ))
         return Decimal(str(value or 0)).quantize(Decimal("0.01"))
 
+    wallet_balances = Decimal(str(db.scalar(select(func.coalesce(func.sum(Wallet.balance), 0)).where(Wallet.currency == "NGN")) or 0)).quantize(Decimal("0.01"))
+    pending_withdrawals = total("withdrawal", "pending", "debit")
+    purchase_types = ("airtime_purchase", "data_purchase", "electricity_purchase", "result_checker_purchase")
+    refund_types = ("airtime_purchase_refund", "data_purchase_refund", "electricity_purchase_refund", "result_checker_refund", "result_checker_purchase_refund")
+    pending_purchase_query = select(func.count(Transaction.id), func.coalesce(func.sum(Transaction.amount), 0)).where(
+        Transaction.transaction_type.in_(purchase_types), Transaction.status == "pending",
+        Transaction.direction == "debit", Transaction.currency == "NGN",
+    )
+    pending_purchase_count, pending_purchase_amount = db.execute(pending_purchase_query).one()
+    completed_purchase_total = db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+        Transaction.transaction_type.in_(purchase_types), Transaction.status == "completed",
+        Transaction.direction == "debit", Transaction.currency == "NGN",
+    ))
+    completed_refunds = db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+        Transaction.transaction_type.in_(refund_types), Transaction.status == "completed",
+        Transaction.direction == "credit", Transaction.currency == "NGN",
+    ))
+    referral_rewards = db.scalar(select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+        Transaction.transaction_type == "referral_bonus", Transaction.status == "completed",
+        Transaction.direction == "credit", Transaction.currency == "NGN",
+    ))
+    confirmed_data_gross_profit = db.scalar(select(func.coalesce(func.sum(DataSaleAccounting.gross_profit), 0)).where(
+        DataSaleAccounting.currency == "NGN",
+    ))
     return {
         "customer_deposits_credited": total("deposit", "completed", "credit"),
         "customer_deposits_pending": total("deposit", "pending", "credit"),
         "customer_withdrawals_completed": total("withdrawal", "completed", "debit"),
-        "customer_withdrawals_pending": total("withdrawal", "pending", "debit"),
+        "customer_withdrawals_pending": pending_withdrawals,
+        "customer_wallet_liabilities": wallet_balances + pending_withdrawals,
+        "wallet_balances": wallet_balances,
+        "pending_purchase_count": int(pending_purchase_count or 0),
+        "pending_purchase_amount": Decimal(str(pending_purchase_amount or 0)).quantize(Decimal("0.01")),
+        "successful_purchase_total": Decimal(str(completed_purchase_total or 0)).quantize(Decimal("0.01")),
+        "customer_refunds_total": Decimal(str(completed_refunds or 0)).quantize(Decimal("0.01")),
+        "confirmed_data_gross_profit": Decimal(str(confirmed_data_gross_profit or 0)).quantize(Decimal("0.01")),
+        "referral_rewards_total": Decimal(str(referral_rewards or 0)).quantize(Decimal("0.01")),
+        "provider_float": None,
+        "provider_float_status": "not_tracked",
+        "pending_settlements": None,
+        "pending_settlements_status": "not_tracked",
+        "provider_funding_history_status": "not_tracked",
+        "withdrawable_bank_cash": None,
+        "withdrawable_bank_cash_status": "unverified",
         "currency": "NGN",
-        "note": "Customer wallet liabilities and outflows; not platform bank cash or an admin withdrawal limit.",
+        "note": "Liabilities include NGN customer wallet balances plus reserved pending withdrawals. Data gross profit is only the recorded data accounting scope. Provider float, settlement, funding history, and withdrawable bank cash are not tracked or verified.",
     }
 
 

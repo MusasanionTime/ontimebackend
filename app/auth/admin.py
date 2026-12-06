@@ -3,7 +3,8 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.security import decode_access_token
+from app.auth.security import decode_access_claims
+from app.auth.sessions import active_session
 from app.database.database import get_db
 from app.models.admin import Admin
 
@@ -17,12 +18,21 @@ def get_current_admin(
 ) -> Admin:
     token = credentials.credentials
 
-    admin_id = decode_access_token(token)
+    claims = decode_access_claims(token)
+    admin_id = claims.get("sub") if claims else None
 
     if not admin_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired admin access token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    session_id = claims.get("sid") if claims else None
+    if session_id and not active_session(db, session_id, subject_id=str(admin_id), subject_type="admin"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin session has expired or been revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

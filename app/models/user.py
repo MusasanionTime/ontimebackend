@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -38,6 +38,11 @@ class User(Base):
         String(255),
         nullable=True,
     )
+
+    login_pin_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    login_pin_failed_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    login_pin_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    login_pin_set_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     referral_code: Mapped[str] = mapped_column(
         String(30),

@@ -15,7 +15,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     SECRET_KEY: str = "CHANGE_THIS_IN_PRODUCTION"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
     # Monnify
     MONNIFY_BASE_URL: str = ""
@@ -60,6 +61,7 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     SMTP_FROM_EMAIL: str = ""
     SMTP_FROM_NAME: str = "ONTIME SUBDATA LTD"
+    BREVO_API_KEY: str = ""
 
     # Frontend
     FRONTEND_URL: str = "http://localhost:3000"

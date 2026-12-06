@@ -1,21 +1,37 @@
+import math
+import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.auth.admin import get_current_admin
-from app.auth.security import create_access_token, verify_password
+from app.auth.admin import get_current_admin, require_super_admin
+from app.auth.security import verify_password
+from app.auth.sessions import (
+    clear_refresh_cookies,
+    create_auth_session,
+    get_request_refresh_token,
+    revoke_refresh_token,
+    revoke_session,
+    revoke_subject_sessions,
+    rotate_refresh_token,
+    set_refresh_cookies,
+    verify_csrf,
+)
 from app.database.database import get_db
 from app.models.admin import Admin
+from app.models.auth_session import AuthSession
 from app.models.transaction import Transaction
 from app.models.user import User
+from app.services.admin_audit import create_admin_audit_log
 from app.models.wallet import Wallet
 from app.schemas.admin import (
     AdminLoginRequest,
     AdminLoginResponse,
     AdminResponse,
 )
+from app.schemas.login import RefreshTokenRequest
 from app.schemas.admin_transactions import (
     AdminTransactionDetailResponse,
     AdminTransactionListItem,
@@ -62,9 +78,11 @@ router = APIRouter(
     "/login",
     response_model=AdminLoginResponse,
 )
+@router.post("/web/login", response_model=AdminLoginResponse)
 def admin_login(
     payload: AdminLoginRequest,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ):
     admin = db.scalar(
@@ -112,14 +130,121 @@ def admin_login(
     db.commit()
     db.refresh(admin)
 
-    access_token = create_access_token(
-        str(admin.id)
-    )
+    tokens = create_auth_session(db, subject_id=admin.id, subject_type="admin", request=request)
+    db.commit()
+    is_web = request.url.path.endswith("/web/login")
+    csrf_token = set_refresh_cookies(response, tokens["refresh_token"], admin=True) if is_web else None
 
     return AdminLoginResponse(
-        access_token=access_token,
+        access_token=tokens["access_token"],
+        refresh_token=None if is_web else tokens["refresh_token"],
+        expires_in=tokens["expires_in"],
+        csrf_token=csrf_token,
         admin=admin,
     )
+
+
+@router.post("/refresh", response_model=AdminLoginResponse)
+@router.post("/web/refresh", response_model=AdminLoginResponse)
+def refresh_admin_session(
+    request: Request,
+    response: Response,
+    payload: RefreshTokenRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    is_web = request.url.path.endswith("/web/refresh") or bool(request.cookies.get("ontime_admin_refresh"))
+    if is_web:
+        verify_csrf(request, admin=True)
+    refresh_token = get_request_refresh_token(request, payload.refresh_token if payload else None, admin=True)
+    tokens = rotate_refresh_token(db, refresh_token or "", expected_subject_type="admin")
+    admin = db.get(Admin, tokens["subject_id"])
+    if not admin or not admin.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Admin account is inactive.")
+    if is_web:
+        csrf_token = set_refresh_cookies(response, tokens["refresh_token"], admin=True)
+        return AdminLoginResponse(access_token=tokens["access_token"], expires_in=tokens["expires_in"], csrf_token=csrf_token, admin=admin)
+    return AdminLoginResponse(access_token=tokens["access_token"], refresh_token=tokens["refresh_token"], expires_in=tokens["expires_in"], admin=admin)
+
+
+@router.post("/logout")
+@router.post("/web/logout")
+def logout_admin_session(
+    request: Request,
+    response: Response,
+    payload: RefreshTokenRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    is_web = request.url.path.endswith("/web/logout") or bool(request.cookies.get("ontime_admin_refresh"))
+    if is_web:
+        verify_csrf(request, admin=True)
+    revoke_refresh_token(db, get_request_refresh_token(request, payload.refresh_token if payload else None, admin=True))
+    db.commit()
+    if is_web:
+        clear_refresh_cookies(response, admin=True)
+    return {"success": True}
+
+
+@router.post("/logout-all")
+def logout_all_admin_sessions(
+    admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    count = revoke_subject_sessions(db, subject_id=admin.id, subject_type="admin")
+    db.commit()
+    return {"success": True, "revoked_sessions": count}
+
+
+@router.get("/sessions")
+def list_auth_sessions(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    admin: Admin = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    total = db.scalar(select(func.count(AuthSession.id))) or 0
+    rows = db.scalars(
+        select(AuthSession).order_by(AuthSession.last_used_at.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    ).all()
+    items = []
+    for row in rows:
+        customer = db.get(User, row.user_id) if row.user_id else None
+        session_admin = db.get(Admin, row.admin_id) if row.admin_id else None
+        items.append({
+            "id": str(row.id),
+            "subject_type": "customer" if row.user_id else "admin",
+            "subject_id": str(row.user_id or row.admin_id),
+            "subject_email": (customer.email if customer else session_admin.email if session_admin else None),
+            "created_at": row.created_at,
+            "last_used_at": row.last_used_at,
+            "expires_at": row.expires_at,
+            "revoked_at": row.revoked_at,
+            "user_agent": row.user_agent,
+            "ip_address": row.ip_address,
+        })
+    return {"items": items, "total": total, "page": page, "page_size": page_size, "total_pages": math.ceil(total / page_size) if total else 0}
+
+
+@router.delete("/sessions/{session_id}")
+def revoke_admin_managed_session(
+    session_id: str,
+    request: Request,
+    admin: Admin = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        parsed_id = uuid.UUID(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Session not found.") from exc
+    if not revoke_session(db, parsed_id):
+        raise HTTPException(status_code=404, detail="Session not found.")
+    create_admin_audit_log(
+        db, admin, "AUTH_SESSION_REVOKED", "auth_session", str(parsed_id),
+        "Administrator revoked an authentication session.", request,
+        {"session_id": str(parsed_id)},
+    )
+    db.commit()
+    return {"success": True}
 
 
 # ============================================================

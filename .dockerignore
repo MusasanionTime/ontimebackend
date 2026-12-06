@@ -37,3 +37,5 @@ Thumbs.db
 # Local databases
 *.sqlite
 *.sqlite3
+.agents/
+skills-lock.json

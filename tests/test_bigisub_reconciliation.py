@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import hmac
 import json
@@ -15,6 +14,18 @@ from starlette.requests import Request
 
 import app.models  # noqa: F401
 from app.api.v1.routes.bigisub_webhooks import bigisub_settled_webhook
+
+
+def _run_async(coroutine):
+    # The webhook's only await is Request.body() over an in-memory receiver.
+    # Drive that immediately completed coroutine without creating a Windows
+    # event loop (which opens a local socket pair and is blocked in CI).
+    iterator = coroutine.__await__()
+    try:
+        iterator.send(None)
+    except StopIteration as completed:
+        return completed.value
+    raise AssertionError("Test webhook unexpectedly performed asynchronous I/O")
 from app.core.config import settings
 from app.database.base import Base
 from app.models.data_pricing import DataPlanPrice, DataSaleAccounting
@@ -136,8 +147,8 @@ def test_signed_success_callback_posts_sale_once_and_duplicate_is_ignored(sessio
     transaction, _wallet = seed_pending_data_purchase(session)
     payload = settled_payload(transaction, event_id=f"txn_{uuid.uuid4().hex}_successful")
 
-    first = asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
-    second = asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
+    first = _run_async(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
+    second = _run_async(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
 
     assert first["status"] == "processed_success"
     assert second["status"] == "duplicate_ignored"
@@ -150,12 +161,12 @@ def test_signed_failure_callback_refunds_once_without_recognizing_revenue(sessio
     transaction, wallet = seed_pending_data_purchase(session)
     payload = settled_payload(transaction, status="failed", event_id=f"txn_{uuid.uuid4().hex}_failed")
 
-    result = asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
-    duplicate = asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
+    result = _run_async(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
+    duplicate = _run_async(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
 
     assert result["status"] == "processed_failure"
     assert duplicate["status"] == "duplicate_ignored"
-    assert session.get(Transaction, transaction.id).status == "failed"
+    assert session.get(Transaction, transaction.id).status == "refunded"
     assert session.get(Wallet, wallet.id).balance == Decimal("1000.00")
     assert session.scalar(select(func.count(DataSaleAccounting.id))) == 0
     assert session.scalar(select(func.count(Transaction.id)).where(Transaction.transaction_type == "data_purchase_refund")) == 1
@@ -165,7 +176,7 @@ def test_signed_callback_amount_mismatch_does_not_change_wallet_or_revenue(sessi
     transaction, wallet = seed_pending_data_purchase(session)
     payload = settled_payload(transaction, amount="901.00")
 
-    result = asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
+    result = _run_async(bigisub_settled_webhook(signed_request(monkeypatch, payload), session))
 
     assert result.status_code == 202
     assert session.get(Transaction, transaction.id).status == "pending"
@@ -176,10 +187,10 @@ def test_signed_callback_amount_mismatch_does_not_change_wallet_or_revenue(sessi
 def test_conflicting_late_status_is_flagged_without_double_credit(session, monkeypatch):
     transaction, wallet = seed_pending_data_purchase(session)
     success = settled_payload(transaction, event_id=f"txn_{uuid.uuid4().hex}_successful")
-    asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, success), session))
+    _run_async(bigisub_settled_webhook(signed_request(monkeypatch, success), session))
     conflict = settled_payload(transaction, status="failed", event_id=f"txn_{uuid.uuid4().hex}_failed")
 
-    result = asyncio.run(bigisub_settled_webhook(signed_request(monkeypatch, conflict), session))
+    result = _run_async(bigisub_settled_webhook(signed_request(monkeypatch, conflict), session))
 
     assert result["status"] == "conflict_review"
     assert session.get(Transaction, transaction.id).status == "completed"
@@ -198,7 +209,7 @@ def test_invalid_signature_is_rejected_without_event_or_wallet_mutation(session,
     request = Request(scope, request._receive)
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(bigisub_settled_webhook(request, session))
+        _run_async(bigisub_settled_webhook(request, session))
 
     assert exc.value.status_code == 401
     assert session.get(Wallet, wallet.id).balance == Decimal("0.00")

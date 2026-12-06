@@ -79,7 +79,10 @@ def record_provider_success(
 ) -> None:
     """Durably checkpoint verified provider success before local finalization."""
     transaction = db.scalar(
-        select(Transaction).where(Transaction.id == purchase_transaction_id).with_for_update()
+        select(Transaction)
+        .where(Transaction.id == purchase_transaction_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not transaction:
         raise ValueError("Purchase transaction was not found.")
@@ -115,6 +118,7 @@ def _post_purchase_commission(
         select(PurchaseCommission)
         .where(PurchaseCommission.source_transaction_id == transaction.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if existing:
         return existing
@@ -200,7 +204,10 @@ def finalize_confirmed_purchase(
 ) -> PurchaseCommission | None:
     """Finalize provider-confirmed purchase and optional commission atomically."""
     transaction = db.scalar(
-        select(Transaction).where(Transaction.id == purchase_transaction_id).with_for_update()
+        select(Transaction)
+        .where(Transaction.id == purchase_transaction_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not transaction:
         raise HTTPException(status_code=404, detail="Purchase transaction not found.")
