@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from starlette.requests import Request
@@ -72,6 +72,61 @@ def test_refresh_tokens_are_stored_as_hashes_and_rotated(db):
     assert claims["sid"] == rotated["session_id"]
     assert active_session(session, claims["sid"], subject_id=str(user_id), subject_type="customer")
     assert session.query(AuthRefreshToken).count() == 2
+
+
+def test_parent_session_insert_is_flushed_before_refresh_token(db):
+    session, user_id = db
+    statements = []
+
+    def capture_insert(_conn, _cursor, statement, _parameters, _context, _many):
+        normalized = statement.lstrip().lower()
+        if normalized.startswith("insert into auth_sessions"):
+            statements.append("session")
+        elif normalized.startswith("insert into auth_refresh_tokens"):
+            statements.append("refresh")
+
+    event.listen(session.get_bind(), "before_cursor_execute", capture_insert)
+    try:
+        create_auth_session(session, subject_id=user_id, subject_type="customer", request=request())
+        session.commit()
+    finally:
+        event.remove(session.get_bind(), "before_cursor_execute", capture_insert)
+    assert statements == ["session", "refresh"]
+
+
+def test_failed_refresh_insert_rolls_back_parent_session(db, monkeypatch):
+    import app.auth.sessions as auth_sessions
+    from sqlalchemy.exc import IntegrityError
+
+    session, user_id = db
+    monkeypatch.setattr(auth_sessions.secrets, "token_urlsafe", lambda _size: "same-refresh-token")
+    issued = create_auth_session(session, subject_id=user_id, subject_type="customer", request=request())
+    session.commit()
+    with pytest.raises(IntegrityError):
+        create_auth_session(session, subject_id=user_id, subject_type="customer", request=request())
+    assert session.query(AuthSession).count() == 1
+    assert session.query(AuthRefreshToken).count() == 1
+    assert session.query(AuthRefreshToken).one().token_hash != issued["refresh_token"]
+
+
+def test_sqlalchemy_hides_bound_parameters_in_database_errors():
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    engine = create_engine("sqlite:///:memory:", hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("CREATE TABLE protected_values (value TEXT UNIQUE)"))
+            connection.commit()
+            connection.execute(text("INSERT INTO protected_values (value) VALUES (:value)"), {"value": "do-not-log-this"})
+            connection.commit()
+            with pytest.raises(IntegrityError) as error:
+                connection.execute(text("INSERT INTO protected_values (value) VALUES (:value)"), {"value": "do-not-log-this"})
+            assert "do-not-log-this" not in str(error.value)
+            assert "[SQL parameters hidden due to hide_parameters=True]" in str(error.value)
+            connection.rollback()
+    finally:
+        engine.dispose()
 
 
 def test_reuse_of_rotated_refresh_token_revokes_the_device_session(db):

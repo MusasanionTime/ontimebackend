@@ -50,17 +50,28 @@ def create_auth_session(
         user_agent=(request.headers.get("user-agent") or "")[:300] or None,
         ip_address=(request.client.host if request.client else None),
     )
-    db.add(auth_session)
-    db.add(
-        AuthRefreshToken(
+    try:
+        # There is no ORM relationship between these two mapped classes, so
+        # flush the parent explicitly before inserting its foreign-key child.
+        db.add(auth_session)
+        db.flush()
+        if auth_session.id is None:
+            raise RuntimeError("Authentication session ID was not persisted.")
+
+        refresh_row = AuthRefreshToken(
             id=uuid.uuid4(),
-            session_id=session_id,
+            session_id=auth_session.id,
             token_hash=_token_hash(refresh_token),
             created_at=now,
             expires_at=expires_at,
         )
-    )
-    db.flush()
+        db.add(refresh_row)
+        db.flush()
+    except Exception:
+        # The caller owns the commit. A failed insert must undo the full unit
+        # of work so neither a parent nor a refresh token is left behind.
+        db.rollback()
+        raise
     return {
         "access_token": create_access_token(str(subject_id), str(session_id)),
         "refresh_token": refresh_token,
@@ -131,17 +142,20 @@ def rotate_refresh_token(db: Session, refresh_token: str, *, expected_subject_ty
     token_row.replaced_by_hash = new_hash
     auth_session.last_used_at = now
     auth_session.expires_at = new_expiry
-    db.add(
-        AuthRefreshToken(
-            id=uuid.uuid4(),
-            session_id=auth_session.id,
-            token_hash=new_hash,
-            created_at=now,
-            expires_at=new_expiry,
-        )
+    refresh_row = AuthRefreshToken(
+        id=uuid.uuid4(),
+        session_id=auth_session.id,
+        token_hash=new_hash,
+        created_at=now,
+        expires_at=new_expiry,
     )
+    db.add(refresh_row)
     subject_id = auth_session.user_id or auth_session.admin_id
-    db.flush()
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        raise
     access_token = create_access_token(str(subject_id), str(auth_session.id))
     db.commit()
     return {

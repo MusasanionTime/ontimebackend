@@ -88,6 +88,9 @@ engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
     pool_recycle=1800,
+    # Do not include bound values such as tokens, PINs, passwords, or financial
+    # data in SQLAlchemy exception messages and engine logs.
+    hide_parameters=True,
     pool_size=5,
     max_overflow=10,
     connect_args={

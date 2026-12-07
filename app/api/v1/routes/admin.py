@@ -127,11 +127,10 @@ def admin_login(
         },
     )
 
+    tokens = create_auth_session(db, subject_id=admin.id, subject_type="admin", request=request)
+    # Keep last-login, audit history, and both session inserts atomic.
     db.commit()
     db.refresh(admin)
-
-    tokens = create_auth_session(db, subject_id=admin.id, subject_type="admin", request=request)
-    db.commit()
     is_web = request.url.path.endswith("/web/login")
     csrf_token = set_refresh_cookies(response, tokens["refresh_token"], admin=True) if is_web else None
 
