@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.auth.security import hash_transaction_pin, verify_transaction_pin
+from app.auth.security import hash_transaction_pin
+from app.auth.transaction_pin import verify_transaction_pin_with_lockout
 from app.core.config import settings
 from app.models.transaction_pin_reset import TransactionPinResetChallenge
 from app.models.user_notification import UserNotification
@@ -141,6 +142,8 @@ def reset_transaction_pin(db: Session, user: User, challenge_id, authorization: 
         raise ValueError("Invalid or expired reset authorization.")
 
     locked_user.transaction_pin_hash = hash_transaction_pin(pin)
+    locked_user.transaction_pin_failed_attempts = 0
+    locked_user.transaction_pin_locked_until = None
     challenge.authorization_hash = None
     challenge.consumed_at = now
     challenge.completed_at = now
@@ -164,7 +167,6 @@ def change_transaction_pin(db: Session, user: User, current_pin: str, new_pin: s
     locked_user = db.scalar(select(User).where(User.id == user.id).with_for_update())
     if not locked_user or not locked_user.transaction_pin_hash:
         raise ValueError("Transaction PIN is not configured.")
-    if not verify_transaction_pin(current_pin, locked_user.transaction_pin_hash):
-        raise ValueError("Current transaction PIN is incorrect.")
+    locked_user = verify_transaction_pin_with_lockout(db, locked_user, current_pin)
     locked_user.transaction_pin_hash = hash_transaction_pin(new_pin)
     db.commit()

@@ -231,16 +231,8 @@ def _send_email(
             )
 
     except HTTPError as exc:
-        error_body = exc.read().decode(
-            "utf-8",
-            errors="replace",
-        )
-
-        logger.error(
-            "Brevo API error. HTTP %s: %s",
-            exc.code,
-            error_body,
-        )
+        # Provider error bodies may echo message content such as a one-time code.
+        logger.error("Brevo API rejected an email request. HTTP %s", exc.code)
 
         raise RuntimeError(
             f"Brevo rejected the email request "

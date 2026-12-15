@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
-from app.auth.security import verify_transaction_pin
+from app.auth.transaction_pin import verify_transaction_pin_with_lockout
 from app.core.config import settings
 from app.database.database import get_db
 from app.models.wallet import Wallet
@@ -89,18 +89,8 @@ class ResultCheckerPurchaseRequest(BaseModel):
 # COMMON HELPERS
 # ============================================================
 
-def _verify_transaction_pin(current_user, pin: str):
-    if not current_user.transaction_pin_hash:
-        raise HTTPException(
-            status_code=400,
-            detail="Transaction PIN has not been set.",
-        )
-
-    if not verify_transaction_pin(pin, current_user.transaction_pin_hash):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid transaction PIN.",
-        )
+def _verify_transaction_pin(db: Session, current_user, pin: str):
+    return verify_transaction_pin_with_lockout(db, current_user, pin)
 
 
 def _get_active_ngn_wallet(db: Session, user_id):
@@ -315,21 +305,8 @@ def purchase_airtime(
             detail="Enter a valid Nigerian phone number.",
         )
 
-    # 4. Verify customer's transaction PIN
-    if not current_user.transaction_pin_hash:
-        raise HTTPException(
-            status_code=400,
-            detail="Please set your transaction PIN first.",
-        )
-
-    if not verify_transaction_pin(
-        payload.pin,
-        current_user.transaction_pin_hash,
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Incorrect transaction PIN.",
-        )
+    # 4. Verify customer's transaction PIN with persisted brute-force lockout.
+    _verify_transaction_pin(db, current_user, payload.pin)
 
     wallet = _get_active_ngn_wallet(db, current_user.id)
     client_request = {
@@ -691,7 +668,7 @@ def purchase_data(
     db: Session = Depends(get_db),
     service: BigisubService = Depends(get_bigisub_service),
 ):
-    _verify_transaction_pin(current_user, payload.transaction_pin)
+    _verify_transaction_pin(db, current_user, payload.transaction_pin)
 
     wallet = _get_active_ngn_wallet(db, current_user.id)
     if payload.idempotency_key:
@@ -975,7 +952,7 @@ def purchase_result_checker(
             detail="Quantity must be between 1 and 20.",
         )
 
-    _verify_transaction_pin(current_user, payload.transaction_pin)
+    _verify_transaction_pin(db, current_user, payload.transaction_pin)
 
     wallet = _get_active_ngn_wallet(db, current_user.id)
     client_request = {"exam": exam, "quantity": payload.quantity}
@@ -1288,7 +1265,7 @@ def purchase_electricity(
     db: Session = Depends(get_db),
     service: BigisubService = Depends(get_bigisub_service),
 ):
-    _verify_transaction_pin(current_user, payload.transaction_pin)
+    _verify_transaction_pin(db, current_user, payload.transaction_pin)
 
     try:
         amount = Decimal(payload.amount).quantize(Decimal("0.01"))

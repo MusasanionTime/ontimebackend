@@ -31,7 +31,7 @@ STAGING_DATABASE = "neondb"
 STAGING_HOST = "ep-old-flower-bdj55qjk.c-8.us-east-2.aws.neon.tech"
 LOCAL_TEST_DATABASE = "ontime_subdata_test"
 LOCAL_TEST_HOSTS = {"localhost", "127.0.0.1", "::1"}
-EXPECTED_REVISION = "d8174a6c2b91"
+EXPECTED_REVISION = "b814c6e72f31"
 
 pytestmark = pytest.mark.postgresql
 

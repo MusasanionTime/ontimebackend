@@ -69,16 +69,26 @@ class ChangePin(BaseModel):
 def request_reset(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
         challenge, otp = create_challenge(db, user, request.client.host if request.client else None)
-        send_transaction_pin_reset_otp_email(str(user.email), otp)
         db.commit()
-        return {"message": "A verification code was sent to your verified email.", "challenge_id": str(challenge.id), "destination_masked": challenge.destination_masked, "expires_in_seconds": 300, "resend_after_seconds": 60}
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=429 if "wait" in str(exc).lower() or "too many" in str(exc).lower() else 400, detail=str(exc)) from exc
     except Exception:
         db.rollback()
+        logger.error("Transaction PIN reset challenge could not be recorded")
+        raise HTTPException(status_code=503, detail="Could not send a verification code. Please try again later.")
+
+    try:
+        send_transaction_pin_reset_otp_email(str(user.email), otp)
+    except Exception:
+        # Keep failed delivery attempts in the audit/rate-limit history, and
+        # ensure a code possibly delivered before a timeout cannot be used.
+        challenge.status = "delivery_failed"
+        db.commit()
         logger.error("Transaction PIN reset code delivery failed")
         raise HTTPException(status_code=503, detail="Could not send a verification code. Please try again later.")
+
+    return {"message": "A verification code was sent to your verified email.", "challenge_id": str(challenge.id), "destination_masked": challenge.destination_masked, "expires_in_seconds": 300, "resend_after_seconds": 60}
 
 
 @router.post("/auth/transaction-pin/reset/verify")
@@ -123,6 +133,9 @@ def change_pin(payload: ChangePin, user: User = Depends(get_current_user), db: S
     try:
         change_transaction_pin(db, user, payload.current_pin, payload.new_pin)
         return {"message": "Transaction PIN changed successfully."}
+    except HTTPException:
+        db.rollback()
+        raise
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -140,7 +153,8 @@ def list_pin_reset_audit(page: int = Query(1, ge=1), page_size: int = Query(25, 
     now = datetime.now(timezone.utc)
     return {"items": [{
         "customer_id": str(challenge.user_id), "customer_email": account.email,
-        "requested_at": challenge.created_at, "status": challenge.status,
+        "requested_at": challenge.created_at,
+        "status": "expired" if challenge.status == "pending" and (challenge.expires_at.replace(tzinfo=timezone.utc) if challenge.expires_at.tzinfo is None else challenge.expires_at) <= now else challenge.status,
         "verification_method": challenge.verification_method,
         "completed_at": challenge.completed_at,
         "attempt_count": challenge.attempt_count,

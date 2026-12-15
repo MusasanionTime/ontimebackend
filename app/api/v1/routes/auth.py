@@ -319,6 +319,8 @@ def set_transaction_pin(
         current_user.transaction_pin_hash = hash_transaction_pin(
             payload.pin
         )
+        current_user.transaction_pin_failed_attempts = 0
+        current_user.transaction_pin_locked_until = None
 
         db.add(current_user)
         db.commit()

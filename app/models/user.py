@@ -38,6 +38,8 @@ class User(Base):
         String(255),
         nullable=True,
     )
+    transaction_pin_failed_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    transaction_pin_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     login_pin_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     login_pin_failed_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

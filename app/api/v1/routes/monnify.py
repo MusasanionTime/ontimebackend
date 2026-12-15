@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
-from app.auth.security import verify_transaction_pin
+from app.auth.transaction_pin import verify_transaction_pin_with_lockout
 from app.core.config import settings
 from app.database.database import SessionLocal, get_db
 from app.models.monnify_account import MonnifyAccount
@@ -357,24 +357,10 @@ def withdraw(
     # 1. Transaction PIN must exist
     # ---------------------------------------------------------
 
-    if not current_user.transaction_pin_hash:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Transaction PIN has not been set.",
-        )
-
     # ---------------------------------------------------------
-    # 2. Verify transaction PIN
+    # 2. Verify PIN with the persisted account lockout policy.
     # ---------------------------------------------------------
-
-    if not verify_transaction_pin(
-        payload.transaction_pin,
-        current_user.transaction_pin_hash,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid transaction PIN.",
-        )
+    current_user = verify_transaction_pin_with_lockout(db, current_user, payload.transaction_pin)
 
     # ---------------------------------------------------------
     # 3. Parse saved bank account ID
