@@ -17,10 +17,12 @@ from app.api.v1.routes.bigisub import router as bigisub_router
 from app.api.v1.routes.bigisub_webhooks import router as bigisub_webhooks_router
 from app.api.v1.routes.changenow import router as changenow_router
 from app.api.v1.routes.login import router as login_router
+from app.api.v1.routes.notifications import router as notifications_router
 from app.api.v1.routes.monnify import router as monnify_router
 from app.api.v1.routes.monnify_deposits import router as monnify_deposits_router
 from app.api.v1.routes.referral import router as referral_router
 from app.api.v1.routes.topify import router as topify_router
+from app.api.v1.routes.transaction_pin import router as transaction_pin_router
 from app.api.v1.routes.wallet import router as wallet_router
 from app.core.config import settings
 
@@ -64,7 +66,9 @@ app.add_middleware(
 # =========================================================
 
 app.include_router(auth_router, prefix="/api/v1")
+app.include_router(transaction_pin_router, prefix="/api/v1")
 app.include_router(login_router, prefix="/api/v1")
+app.include_router(notifications_router, prefix="/api/v1")
 
 
 # =========================================================

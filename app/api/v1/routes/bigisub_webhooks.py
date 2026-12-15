@@ -96,10 +96,19 @@ async def bigisub_settled_webhook(
     final_status = str(data.get("status", "")).strip().lower()
     service_name = str(data.get("service", "")).strip().lower()
     amount_value = data.get("amount")
+    occurred_raw = payload.get("occurred_at")
+    try:
+        occurred_at = datetime.fromisoformat(str(occurred_raw).replace("Z", "+00:00"))
+        if occurred_at.tzinfo is None:
+            raise ValueError("timezone required")
+        occurred_at = occurred_at.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="BigiSub event time is invalid.") from None
     safe_metadata = {
         "service": service_name[:40],
         "channel": str(data.get("channel", ""))[:40],
         "source": "bigisub",
+        "occurred_at": occurred_at.isoformat(),
     }
 
     if event_type != "transaction.settled":
@@ -195,6 +204,44 @@ async def bigisub_settled_webhook(
             status_code=status.HTTP_202_ACCEPTED,
             media_type="application/json",
         )
+
+    transaction_metadata = dict(transaction.provider_metadata or {})
+    previous_event_time_raw = transaction_metadata.get("bigisub_last_event_occurred_at")
+    if previous_event_time_raw:
+        try:
+            previous_event_time = datetime.fromisoformat(str(previous_event_time_raw).replace("Z", "+00:00"))
+            if previous_event_time.tzinfo is None:
+                raise ValueError("timezone required")
+            previous_event_time = previous_event_time.astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            previous_event_time = None
+        if previous_event_time and occurred_at < previous_event_time:
+            event.status = "stale_ignored"
+            event.processed_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"success": True, "status": "stale_ignored"}
+        if (
+            previous_event_time
+            and occurred_at == previous_event_time
+            and final_status != transaction_metadata.get("bigisub_last_event_status")
+        ):
+            transaction_metadata["bigisub_reconciliation_review"] = {
+                "local_status": transaction.status,
+                "provider_status": final_status[:30],
+                "provider_reference": provider_reference,
+                "source": "signed_webhook_equal_timestamp_conflict",
+            }
+            transaction.provider_metadata = transaction_metadata
+            event.status = "conflict_review"
+            event.processed_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"success": True, "status": "conflict_review"}
+
+    transaction_metadata["bigisub_last_event_occurred_at"] = occurred_at.isoformat()
+    transaction_metadata["bigisub_last_event_status"] = final_status[:30]
+    transaction_metadata["bigisub_last_event_id"] = event_id
+    transaction.provider_metadata = transaction_metadata
+    db.flush()
 
     try:
         result = apply_confirmed_purchase_status(

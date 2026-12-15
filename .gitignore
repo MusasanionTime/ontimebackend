@@ -64,4 +64,8 @@ node_modules/
 
 .env.staging
 
+# Local agent/development metadata
+.agents/
+skills-lock.json
+
 .env

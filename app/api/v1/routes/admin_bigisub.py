@@ -10,9 +10,16 @@ from sqlalchemy.orm import Session
 from app.auth.admin import get_current_admin, require_super_admin
 from app.bigisub.reconciliation import apply_confirmed_purchase_status, parse_provider_amount
 from app.bigisub.service import BigisubService
+from app.core.config import settings
 from app.database.database import get_db
 from app.models.admin import Admin
+from app.models.bigisub_webhook_event import BigisubWebhookEvent
+from app.models.bigisub_sale_reversal import BigisubSaleReversal
+from app.models.commission import CommissionReversal, PurchaseCommission
+from app.models.platform_wallet import PlatformTransaction
 from app.models.transaction import Transaction
+from app.models.bigisub_refund_obligation import BigisubRefundObligation
+from app.models.worker_heartbeat import WorkerHeartbeat
 from app.services.admin_audit import create_admin_audit_log
 from app.schemas.admin_bigisub import (
     AdminBigisubStatusResponse,
@@ -117,10 +124,12 @@ def requery_bigisub_purchase(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="BigiSub transaction not found.") from exc
     row = db.scalar(select(Transaction).where(Transaction.id == transaction_uuid).with_for_update())
-    if not row or row.provider != "bigisub" or row.status != "pending":
-        raise HTTPException(status_code=409, detail="Only a pending BigiSub purchase can be requeried.")
-    if row.transaction_type not in {"airtime_purchase", "data_purchase", "electricity_purchase"}:
-        raise HTTPException(status_code=409, detail="This purchase type is not supported by BigiSub requery.")
+    if not row or row.provider != "bigisub" or row.status not in {"pending", "refund_pending"}:
+        raise HTTPException(status_code=409, detail="Only a pending or refund-pending BigiSub purchase can be requeried.")
+    if not settings.BIGISUB_RECONCILIATION_ENABLED:
+        raise HTTPException(status_code=503, detail="BigiSub reconciliation is disabled by configuration.")
+    if row.transaction_type not in {"airtime_purchase", "data_purchase", "electricity_purchase", "result_checker_purchase"}:
+        raise HTTPException(status_code=409, detail="This purchase type is not supported by BigiSub status lookup.")
     if not row.provider_reference:
         metadata = dict(row.provider_metadata or {})
         metadata["bigisub_manual_review_required"] = True
@@ -129,7 +138,10 @@ def requery_bigisub_purchase(
         db.commit()
         raise HTTPException(status_code=409, detail="No provider transaction ID was saved; this purchase requires manual review.")
     try:
-        provider_result = service.requery_transaction_status(row.provider_reference)
+        if row.transaction_type == "result_checker_purchase":
+            provider_result = service.get_transaction_status(row.provider_reference)
+        else:
+            provider_result = service.requery_transaction_status(row.provider_reference)
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=502, detail="BigiSub could not confirm the transaction status.") from exc
@@ -144,8 +156,9 @@ def requery_bigisub_purchase(
         "airtime_purchase": "airtime",
         "data_purchase": "data",
         "electricity_purchase": "electricity",
+        "result_checker_purchase": "result_checker",
     }[row.transaction_type]
-    returned_service = data.get("service_type")
+    returned_service = data.get("service_type") or data.get("service")
     if returned_service and str(returned_service).lower() != service_expected:
         raise HTTPException(status_code=409, detail="BigiSub returned a different service type.")
     returned_amount = data.get("amount")
@@ -182,7 +195,7 @@ def list_pending_bigisub_transactions(
     _admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    filters = [Transaction.provider == "bigisub", Transaction.status == "pending"]
+    filters = [Transaction.provider == "bigisub", Transaction.status.in_(["pending", "refund_pending"])]
     if search and search.strip():
         term = f"%{search.strip()}%"
         filters.append(or_(Transaction.reference.ilike(term), Transaction.provider_reference.ilike(term)))
@@ -215,6 +228,156 @@ def list_pending_bigisub_transactions(
             "manual_review_reason": metadata.get("bigisub_manual_review_reason"),
         })
     return {"items": items, "total": total, "page": page, "page_size": page_size, "total_pages": math.ceil(total / page_size) if total else 0}
+
+
+@router.get("/reconciliation-history")
+def list_bigisub_reconciliation_history(
+    search: str | None = Query(None, max_length=100),
+    transaction_status: str | None = Query(None, max_length=20),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    _admin: Admin = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Read-only BigiSub purchase/refund ledger view for authorized admins."""
+    purchase_types = (
+        "airtime_purchase", "data_purchase", "electricity_purchase", "result_checker_purchase"
+    )
+    filters = [Transaction.provider == "bigisub", Transaction.transaction_type.in_(purchase_types)]
+    if transaction_status and transaction_status.lower() != "all":
+        filters.append(Transaction.status == transaction_status.lower())
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        filters.append(or_(Transaction.reference.ilike(term), Transaction.provider_reference.ilike(term)))
+    total = db.scalar(select(func.count(Transaction.id)).where(*filters)) or 0
+    purchases = db.scalars(
+        select(Transaction).where(*filters)
+        .order_by(Transaction.created_at.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    ).all()
+    refund_refs = [f"{row.reference}-REFUND" for row in purchases]
+    refunds = db.scalars(select(Transaction).where(Transaction.reference.in_(refund_refs))).all() if refund_refs else []
+    refund_by_reference = {row.reference: row for row in refunds}
+    commissions = db.scalars(select(PurchaseCommission).where(
+        PurchaseCommission.source_transaction_id.in_([row.id for row in purchases])
+    )).all() if purchases else []
+    commission_by_transaction = {row.source_transaction_id: row for row in commissions}
+    commission_reversals = db.scalars(select(CommissionReversal).where(
+        CommissionReversal.refund_reference.in_(refund_refs)
+    )).all() if refund_refs else []
+    reversal_by_refund = {row.refund_reference: row for row in commission_reversals}
+    sale_reversals = db.scalars(select(BigisubSaleReversal).where(
+        BigisubSaleReversal.source_transaction_id.in_([row.id for row in purchases])
+    )).all() if purchases else []
+    sale_reversal_by_source = {row.source_transaction_id: row for row in sale_reversals}
+    reversal_ledger_ids = [ledger_id for reversal in sale_reversals for ledger_id in (
+        reversal.revenue_reversal_platform_transaction_id,
+        reversal.cost_reversal_platform_transaction_id,
+    ) if ledger_id]
+    reversal_ledgers = db.scalars(select(PlatformTransaction).where(
+        PlatformTransaction.id.in_(reversal_ledger_ids)
+    )).all() if reversal_ledger_ids else []
+    reversal_ledger_by_id = {row.id: row for row in reversal_ledgers}
+
+    items = []
+    for row in purchases:
+        metadata = row.provider_metadata or {}
+        snapshot = metadata.get("data_pricing") if isinstance(metadata.get("data_pricing"), dict) else {}
+        refund = refund_by_reference.get(f"{row.reference}-REFUND")
+        commission = commission_by_transaction.get(row.id)
+        commission_reversal = reversal_by_refund.get(f"{row.reference}-REFUND")
+        sale_reversal = sale_reversal_by_source.get(row.id)
+        revenue_ledger = reversal_ledger_by_id.get(sale_reversal.revenue_reversal_platform_transaction_id) if sale_reversal else None
+        cost_ledger = reversal_ledger_by_id.get(sale_reversal.cost_reversal_platform_transaction_id) if sale_reversal and sale_reversal.cost_reversal_platform_transaction_id else None
+        items.append({
+            "id": str(row.id), "reference": row.reference,
+            "provider_reference": row.provider_reference,
+            "transaction_type": row.transaction_type, "amount": row.amount,
+            "currency": row.currency, "status": row.status,
+            "created_at": row.created_at,
+            "provider_cost": snapshot.get("supplier_cost", metadata.get("bigisub_reconciliation_amount")),
+            "commission_amount": commission.commission_amount if commission else None,
+            "commission_status": commission.status if commission else None,
+            "reconciliation_attempts": int(metadata.get("bigisub_requery_count", 0) or 0),
+            "last_verification_at": metadata.get("bigisub_last_requery_at"),
+            "next_verification_at": metadata.get("bigisub_next_requery_at"),
+            "manual_review_required": bool(metadata.get("bigisub_manual_review_required")),
+            "manual_review_reason": metadata.get("bigisub_manual_review_reason"),
+            "reconciliation_exception": metadata.get("bigisub_reconciliation_review"),
+            "refund": ({
+                "reference": refund.reference, "amount": refund.amount,
+                "status": refund.status, "created_at": refund.created_at,
+            } if refund else None),
+            "commission_reversal_status": commission_reversal.status if commission_reversal else None,
+            "platform_reversal": ({
+                "provider_reversal_reference": sale_reversal.provider_reversal_reference,
+                "created_at": sale_reversal.created_at,
+                "revenue_amount": sale_reversal.revenue_amount,
+                "cost_amount": sale_reversal.cost_amount,
+                "revenue_ledger_reference": revenue_ledger.reference if revenue_ledger else None,
+                "revenue_ledger_status": revenue_ledger.status if revenue_ledger else None,
+                "cost_ledger_reference": cost_ledger.reference if cost_ledger else None,
+                "cost_ledger_status": cost_ledger.status if cost_ledger else None,
+            } if sale_reversal else None),
+        })
+    webhook_events = db.scalars(
+        select(BigisubWebhookEvent)
+        .where(BigisubWebhookEvent.status.in_(["review_required", "unmatched", "failed"]))
+        .order_by(BigisubWebhookEvent.received_at.desc()).limit(100)
+    ).all()
+    return {
+        "items": items, "total": total, "page": page, "page_size": page_size,
+        "total_pages": math.ceil(total / page_size) if total else 0,
+        "webhook_exceptions": [{
+            "event_id": event.event_id, "provider_reference": event.provider_reference,
+            "request_reference": event.request_reference, "status": event.status,
+            "received_at": event.received_at,
+        } for event in webhook_events],
+    }
+
+
+@router.get("/refund-obligations")
+def list_refund_obligations(
+    page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100),
+    _admin: Admin = Depends(get_current_admin), db: Session = Depends(get_db),
+):
+    total = db.scalar(select(func.count(BigisubRefundObligation.id))) or 0
+    rows = db.scalars(select(BigisubRefundObligation)
+        .order_by(BigisubRefundObligation.created_at.desc())
+        .offset((page - 1) * page_size).limit(page_size)).all()
+    sources = db.scalars(select(Transaction).where(Transaction.id.in_([row.source_transaction_id for row in rows]))).all() if rows else []
+    source_by_id = {row.id: row for row in sources}
+    return {
+        "items": [{
+            "id": str(row.id), "reference": row.reference,
+            "source_reference": source_by_id[row.source_transaction_id].reference if row.source_transaction_id in source_by_id else None,
+            "provider_reversal_reference": row.provider_reversal_reference,
+            "amount": row.amount, "currency": row.currency, "status": row.status,
+            "reason": row.reason, "resolution_evidence_reference": row.resolution_evidence_reference,
+            "attempts": row.attempts, "last_attempt_at": row.last_attempt_at,
+            "created_at": row.created_at,
+        } for row in rows],
+        "total": total, "page": page, "page_size": page_size,
+        "total_pages": math.ceil(total / page_size) if total else 0,
+        "available_platform_ledger_balance_is_not_verified_bank_cash": True,
+    }
+
+
+@router.get("/worker-health")
+def get_bigisub_worker_health(
+    _admin: Admin = Depends(get_current_admin), db: Session = Depends(get_db),
+):
+    heartbeat = db.get(WorkerHeartbeat, "bigisub_reconciliation")
+    return {
+        "worker": "bigisub_reconciliation",
+        "enabled": settings.BIGISUB_RECONCILIATION_ENABLED,
+        "status": "disabled" if not settings.BIGISUB_RECONCILIATION_ENABLED else ("never_started" if not heartbeat else "running_or_recent"),
+        "last_started_at": heartbeat.last_started_at if heartbeat else None,
+        "last_succeeded_at": heartbeat.last_succeeded_at if heartbeat else None,
+        "last_error_at": heartbeat.last_error_at if heartbeat else None,
+        "last_error_type": heartbeat.last_error_type if heartbeat else None,
+        "processed_count": heartbeat.processed_count if heartbeat else 0,
+    }
 
 @router.get(
     "/status",

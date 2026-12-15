@@ -106,6 +106,9 @@ SessionLocal = sessionmaker(
     expire_on_commit=False,
 )
 
+# Register the database-backed notification hook for API requests and workers.
+from app.notifications import events as _notification_events  # noqa: E402,F401
+
 
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()

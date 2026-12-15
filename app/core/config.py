@@ -1,6 +1,7 @@
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 
 
 class Settings(BaseSettings):
@@ -49,6 +50,11 @@ class Settings(BaseSettings):
     # Legacy VTU purchase path; override if BigiSub documents a different path.
     BIGISUB_DATA_PURCHASE_PATH: str = ""
     BIGISUB_WEBHOOK_SECRET: str = ""
+    BIGISUB_RECONCILIATION_ENABLED: bool = False
+    BIGISUB_RECONCILIATION_MAX_RETRIES: int = Field(default=12, ge=1, le=100)
+    BIGISUB_RECONCILIATION_MAX_BACKOFF_SECONDS: int = Field(default=3600, ge=30, le=86400)
+    BIGISUB_RECONCILIATION_ESCALATION_SECONDS: int = Field(default=21600, ge=300, le=604800)
+    BIGISUB_RECONCILIATION_POLL_SECONDS: int = Field(default=15, ge=5, le=300)
 
     # Other crypto provider
     CRYPTO_API_BASE_URL: str = ""

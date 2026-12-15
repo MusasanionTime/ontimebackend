@@ -2,6 +2,7 @@
 import html
 import json
 import logging
+from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -374,6 +375,38 @@ Your trusted digital services partner.
         subject="Your Password Reset Code | ONTIME SUBDATA LTD",
         text_body=text_body.strip(),
         html_body=html_body,
+    )
+
+
+def send_transaction_pin_reset_otp_email(recipient_email: str, otp: str) -> None:
+    """Deliver the purpose-specific transaction PIN recovery code."""
+    safe_otp = html.escape(str(otp))
+    content = f"""
+      <p style="color:{DARK_COLOR};font-size:14px;line-height:1.7">A request was made to reset the transaction PIN on your ONTIME account.</p>
+      <div style="background:#F0F5FF;border:1px solid #D6E4FF;border-radius:12px;padding:24px;text-align:center;margin:20px 0">
+        <p style="color:{MUTED_COLOR};font-size:12px;font-weight:bold;letter-spacing:1.5px">YOUR VERIFICATION CODE</p>
+        <div style="color:{BRAND_COLOR};font-size:36px;font-weight:bold;letter-spacing:9px">{safe_otp}</div>
+        <p style="color:{MUTED_COLOR};font-size:12px">This code expires in 5 minutes. Never share it.</p>
+      </div>
+      <p style="color:{MUTED_COLOR};font-size:13px">If you did not request this change, ignore this email and contact customer support.</p>
+    """
+    _send_email(
+        recipient_email=recipient_email,
+        subject="Your Transaction PIN Reset Code | ONTIME SUBDATA LTD",
+        text_body=f"ONTIME SUBDATA LTD\n\nYour transaction PIN reset code is: {otp}\n\nThis code expires in 5 minutes. Never share it. If you did not request this change, contact customer support.",
+        html_body=_email_layout(title="Transaction PIN Reset", subtitle="Verify this security change using the code below.", content=content),
+    )
+
+
+def send_transaction_pin_changed_email(recipient_email: str) -> None:
+    """Send a security alert that contains no PIN or verification material."""
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    content = f"<p style=\"color:{DARK_COLOR};font-size:14px;line-height:1.7\">Your ONTIME transaction PIN was successfully reset on {html.escape(when)}. If you did not authorize this change, contact customer support immediately.</p>"
+    _send_email(
+        recipient_email=recipient_email,
+        subject="Transaction PIN Changed | ONTIME SUBDATA LTD",
+        text_body=f"Your ONTIME transaction PIN was successfully reset on {when}. If you did not authorize this change, contact customer support immediately.",
+        html_body=_email_layout(title="Transaction PIN Changed", subtitle="Security alert", content=content),
     )
 
 
