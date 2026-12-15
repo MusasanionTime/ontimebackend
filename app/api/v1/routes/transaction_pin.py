@@ -16,6 +16,7 @@ from app.auth.transaction_pin_reset import (
     verify_challenge,
 )
 from app.database.database import get_db
+from app.models.admin import Admin
 from app.models.transaction_pin_reset import TransactionPinResetChallenge
 from app.models.user import User
 from app.services.email_service import send_transaction_pin_reset_otp_email
